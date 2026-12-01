@@ -14,6 +14,7 @@ import { trapTabKey } from '../utils/focusTrap';
 import Avatar from './Avatar';
 import EditProfileView from './settings/EditProfileView';
 import ViewProfileView from './settings/ViewProfileView';
+import PrivacySettingsView from './settings/PrivacySettingsView';
 import BlockedUsersView from './settings/BlockedUsersView';
 import LogoutConfirmDialog from './settings/LogoutConfirmDialog';
 
@@ -107,6 +108,8 @@ const SettingsPanel = ({ isOpen, onClose, returnFocusRef }) => {
       ? SETTINGS_COPY.editProfile.title
       : subView === 'view'
       ? SETTINGS_COPY.viewProfile.title
+      : subView === 'privacy'
+      ? SETTINGS_COPY.privacy.title
       : subView === 'blocked'
       ? SETTINGS_COPY.blockedUsers.title
       : SETTINGS_COPY.title;
@@ -395,6 +398,25 @@ const SettingsPanel = ({ isOpen, onClose, returnFocusRef }) => {
               <button
                 type="button"
                 className="settings-nav-row"
+                onClick={() => setSubView('privacy')}
+              >
+                <span className="settings-row-icon" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                  </svg>
+                </span>
+                <span className="settings-row-label">{SETTINGS_COPY.rows.privacy}</span>
+                <span className="settings-row-chevron" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                    <polyline points="9 18 15 12 9 6" />
+                  </svg>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="settings-nav-row"
                 onClick={() => setSubView('blocked')}
               >
                 <span className="settings-row-icon" aria-hidden="true">
@@ -444,6 +466,14 @@ const SettingsPanel = ({ isOpen, onClose, returnFocusRef }) => {
         )}
 
         {subView === 'view' && <ViewProfileView user={user} />}
+
+        {subView === 'privacy' && (
+          <PrivacySettingsView
+            user={user}
+            onUserUpdated={updateUser}
+            onToast={showToast}
+          />
+        )}
 
         {subView === 'blocked' && <BlockedUsersView onToast={showToast} />}
       </div>

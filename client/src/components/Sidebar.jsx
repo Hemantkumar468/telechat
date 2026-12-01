@@ -68,6 +68,13 @@ const Sidebar = ({
           </button>
         );
       default:
+        if (targetUser.allowRequests === false) {
+          return (
+            <button type="button" className="action-btn action-muted" disabled>
+              Unavailable
+            </button>
+          );
+        }
         return (
           <button
             type="button"
@@ -293,7 +300,12 @@ const Sidebar = ({
                         <Avatar user={sender} size={42} />
                         <div className="user-row-body">
                           <div className="user-name">{sender.name}</div>
-                          <div className="user-status">{sender.email}</div>
+                          <div className="user-status">
+                            {sender.email ||
+                              (sender.username
+                                ? `@${sender.username}`
+                                : 'Connection request')}
+                          </div>
                         </div>
                       </div>
                       <div className="request-actions">
@@ -336,7 +348,12 @@ const Sidebar = ({
                         <Avatar user={target} size={42} />
                         <div className="user-row-body">
                           <div className="user-name">{target.name}</div>
-                          <div className="user-status">{target.email}</div>
+                          <div className="user-status">
+                            {target.email ||
+                              (target.username
+                                ? `@${target.username}`
+                                : 'Pending request')}
+                          </div>
                         </div>
                       </div>
                       <div className="request-actions">

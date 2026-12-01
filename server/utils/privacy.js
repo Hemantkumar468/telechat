@@ -3,9 +3,17 @@ const { AppError, ERROR_CODES } = require('./AppError');
 
 const ALLOWED_THEMES = new Set(['light', 'dark', 'system']);
 const ALLOWED_PRIVACY = new Set(['everyone', 'contacts', 'nobody']);
+const ALLOWED_WHO_CAN_MESSAGE = new Set(['everyone', 'contacts']);
 const ALLOWED_SETTINGS_KEYS = new Set(['theme', 'notifications', 'privacy']);
 const ALLOWED_NOTIFICATION_KEYS = new Set(['sound', 'preview']);
-const ALLOWED_PRIVACY_KEYS = new Set(['lastSeen', 'profilePhoto', 'onlineStatus']);
+const ALLOWED_PRIVACY_KEYS = new Set([
+  'profilePhoto',
+  'bio',
+  'email',
+  'lastSeen',
+  'onlineStatus',
+  'whoCanMessageMe',
+]);
 
 const DEFAULT_SETTINGS = {
   theme: 'dark',
@@ -14,9 +22,12 @@ const DEFAULT_SETTINGS = {
     preview: true,
   },
   privacy: {
-    lastSeen: 'everyone',
     profilePhoto: 'everyone',
+    bio: 'everyone',
+    email: 'contacts',
+    lastSeen: 'everyone',
     onlineStatus: 'everyone',
+    whoCanMessageMe: 'everyone',
   },
 };
 
@@ -41,15 +52,24 @@ const normalizeSettings = (rawSettings = {}) => ({
         : DEFAULT_SETTINGS.notifications.preview,
   },
   privacy: {
-    lastSeen: ALLOWED_PRIVACY.has(rawSettings?.privacy?.lastSeen)
-      ? rawSettings.privacy.lastSeen
-      : DEFAULT_SETTINGS.privacy.lastSeen,
     profilePhoto: ALLOWED_PRIVACY.has(rawSettings?.privacy?.profilePhoto)
       ? rawSettings.privacy.profilePhoto
       : DEFAULT_SETTINGS.privacy.profilePhoto,
+    bio: ALLOWED_PRIVACY.has(rawSettings?.privacy?.bio)
+      ? rawSettings.privacy.bio
+      : DEFAULT_SETTINGS.privacy.bio,
+    email: ALLOWED_PRIVACY.has(rawSettings?.privacy?.email)
+      ? rawSettings.privacy.email
+      : DEFAULT_SETTINGS.privacy.email,
+    lastSeen: ALLOWED_PRIVACY.has(rawSettings?.privacy?.lastSeen)
+      ? rawSettings.privacy.lastSeen
+      : DEFAULT_SETTINGS.privacy.lastSeen,
     onlineStatus: ALLOWED_PRIVACY.has(rawSettings?.privacy?.onlineStatus)
       ? rawSettings.privacy.onlineStatus
       : DEFAULT_SETTINGS.privacy.onlineStatus,
+    whoCanMessageMe: ALLOWED_WHO_CAN_MESSAGE.has(rawSettings?.privacy?.whoCanMessageMe)
+      ? rawSettings.privacy.whoCanMessageMe
+      : DEFAULT_SETTINGS.privacy.whoCanMessageMe,
   },
 });
 
@@ -64,16 +84,35 @@ const canViewerSeeField = (settingValue, isContact, isBlocked = false) => {
   return false; // 'nobody' or unknown
 };
 
-/**
- * Formats a user object according to the target user's privacy settings and relationship.
- * Strips internal settings from other users and hides avatar/lastSeen when restricted.
- */
+const canViewerSeeLastSeen = (
+  targetLastSeenSetting,
+  isContact,
+  isBlocked = false,
+  viewerPrivacy = null
+) => {
+  if (isBlocked) return false;
+  // Telegram-style reciprocal rule: if viewer hides their last seen from nobody, they also don't see others'
+  if (viewerPrivacy?.lastSeen === 'nobody') return false;
+  return canViewerSeeField(targetLastSeenSetting, isContact, isBlocked);
+};
+
+const canViewerMessageOrRequest = (targetUserDoc, isContact, isBlocked = false) => {
+  if (isBlocked) return false;
+  if (isContact) return true;
+  const settings = normalizeSettings(targetUserDoc?.settings);
+  return settings.privacy.whoCanMessageMe === 'everyone';
+};
+
 const sanitizeLegacyAvatar = (avatar) =>
   typeof avatar === 'string' && !avatar.includes('res.cloudinary.com/') ? avatar : '';
 
+/**
+ * Formats a user object according to the target user's privacy settings and relationship.
+ * Hidden fields are completely omitted from the output object (never leaked to the client).
+ */
 const formatUserForViewer = (
   userDoc,
-  { isContact = false, isBlocked = false, isSelf = false } = {}
+  { isContact = false, isBlocked = false, isSelf = false, viewerPrivacy = null } = {}
 ) => {
   if (!userDoc) return null;
   const plain = typeof userDoc.toObject === 'function' ? userDoc.toObject() : userDoc;
@@ -90,7 +129,16 @@ const formatUserForViewer = (
       avatar: plain.avatarKey ? '' : safePublicAvatar,
       ...(plain.avatarKey ? { _avatarKey: plain.avatarKey } : {}),
       lastSeen: plain.lastSeen || plain.createdAt || null,
+      mutedUsers: Array.isArray(plain.mutedUsers) ? plain.mutedUsers : [],
       settings,
+      createdAt: plain.createdAt,
+    };
+  }
+
+  if (isBlocked) {
+    return {
+      _id: plain._id,
+      name: plain.name,
       createdAt: plain.createdAt,
     };
   }
@@ -98,31 +146,54 @@ const formatUserForViewer = (
   const canSeePhoto = canViewerSeeField(
     settings.privacy.profilePhoto,
     isContact,
-    isBlocked
+    false
   );
-  const canSeeLastSeen = canViewerSeeField(
+  const canSeeBio = canViewerSeeField(settings.privacy.bio, isContact, false);
+  const canSeeEmail = canViewerSeeField(settings.privacy.email, isContact, false);
+  const canSeeLastSeen = canViewerSeeLastSeen(
     settings.privacy.lastSeen,
     isContact,
-    isBlocked
+    false,
+    viewerPrivacy
   );
   const canSeeOnline = canViewerSeeField(
     settings.privacy.onlineStatus,
     isContact,
-    isBlocked
+    false
   );
 
-  return {
+  const formatted = {
     _id: plain._id,
     name: plain.name,
-    ...(plain.email && !isBlocked ? { email: plain.email } : {}),
-    username: isBlocked ? null : plain.username || null,
-    bio: isBlocked ? '' : plain.bio || '',
-    avatar: canSeePhoto && !plain.avatarKey ? safePublicAvatar : '',
-    ...(canSeePhoto && plain.avatarKey ? { _avatarKey: plain.avatarKey } : {}),
-    lastSeen: canSeeLastSeen ? plain.lastSeen || null : null,
     canSeeOnline,
     createdAt: plain.createdAt,
   };
+
+  if (plain.username) {
+    formatted.username = plain.username;
+  }
+
+  if (canSeeEmail && plain.email) {
+    formatted.email = plain.email;
+  }
+
+  if (canSeeBio && plain.bio) {
+    formatted.bio = plain.bio;
+  }
+
+  if (canSeePhoto) {
+    if (plain.avatarKey) {
+      formatted._avatarKey = plain.avatarKey;
+    } else if (safePublicAvatar) {
+      formatted.avatar = safePublicAvatar;
+    }
+  }
+
+  if (canSeeLastSeen) {
+    formatted.lastSeen = plain.lastSeen || null;
+  }
+
+  return formatted;
 };
 
 /**
@@ -131,13 +202,17 @@ const formatUserForViewer = (
  */
 const buildViewedProfile = (
   userDoc,
-  { isContact = false, isBlocked = false, isSelf = false, isOnline = false } = {}
+  {
+    isContact = false,
+    isBlocked = false,
+    isSelf = false,
+    isOnline = false,
+    viewerPrivacy = null,
+  } = {}
 ) => {
   if (!userDoc) return null;
   const plain = typeof userDoc.toObject === 'function' ? userDoc.toObject() : userDoc;
-  const rawPrivacy = isPlainObject(plain.settings?.privacy)
-    ? plain.settings.privacy
-    : {};
+  const settings = normalizeSettings(plain.settings);
   const safePublicAvatar = sanitizeLegacyAvatar(plain.avatar);
 
   if (isBlocked) {
@@ -165,23 +240,21 @@ const buildViewedProfile = (
     };
   }
 
-  const getPrivacyRule = (key) =>
-    ALLOWED_PRIVACY.has(rawPrivacy[key]) ? rawPrivacy[key] : 'everyone';
-
   const canSeePhoto = canViewerSeeField(
-    getPrivacyRule('profilePhoto'),
+    settings.privacy.profilePhoto,
     isContact,
     false
   );
-  const canSeeBio = canViewerSeeField(getPrivacyRule('bio'), isContact, false);
-  const canSeeEmail = canViewerSeeField(getPrivacyRule('email'), isContact, false);
-  const canSeeLastSeen = canViewerSeeField(
-    getPrivacyRule('lastSeen'),
+  const canSeeBio = canViewerSeeField(settings.privacy.bio, isContact, false);
+  const canSeeEmail = canViewerSeeField(settings.privacy.email, isContact, false);
+  const canSeeLastSeen = canViewerSeeLastSeen(
+    settings.privacy.lastSeen,
     isContact,
-    false
+    false,
+    viewerPrivacy
   );
   const canSeeOnline = canViewerSeeField(
-    getPrivacyRule('onlineStatus'),
+    settings.privacy.onlineStatus,
     isContact,
     false
   );
@@ -242,6 +315,61 @@ const getAcceptedContactIdSet = async (userId) => {
     set.add(reqId === myId ? recId : reqId);
   });
   return set;
+};
+
+/**
+ * Validates and whitelists a flat privacy patch object for GET/PATCH /api/settings/privacy
+ * and nested privacy inside PATCH /api/settings.
+ */
+const validatePrivacyPatch = (privacyBody) => {
+  if (!isPlainObject(privacyBody)) {
+    throw new AppError(
+      'Please check your privacy settings.',
+      400,
+      ERROR_CODES.VALIDATION_ERROR
+    );
+  }
+
+  const privKeys = Object.keys(privacyBody);
+  if (privKeys.length === 0) {
+    throw new AppError(
+      'Please choose at least one privacy setting to save.',
+      400,
+      ERROR_CODES.VALIDATION_ERROR
+    );
+  }
+
+  const mongoSet = {};
+  for (const pk of privKeys) {
+    if (!ALLOWED_PRIVACY_KEYS.has(pk)) {
+      throw new AppError(
+        'That privacy option cannot be changed.',
+        400,
+        ERROR_CODES.VALIDATION_ERROR
+      );
+    }
+
+    const value = privacyBody[pk];
+    if (pk === 'whoCanMessageMe') {
+      if (!ALLOWED_WHO_CAN_MESSAGE.has(value)) {
+        throw new AppError(
+          'Please pick Everyone or Contacts only.',
+          400,
+          ERROR_CODES.VALIDATION_ERROR
+        );
+      }
+    } else if (!ALLOWED_PRIVACY.has(value)) {
+      throw new AppError(
+        'Please pick Everyone, My contacts, or Nobody.',
+        400,
+        ERROR_CODES.VALIDATION_ERROR
+      );
+    }
+
+    mongoSet[`settings.privacy.${pk}`] = value;
+  }
+
+  return mongoSet;
 };
 
 /**
@@ -311,24 +439,7 @@ const validateSettingsPatch = (body) => {
   }
 
   if (body.privacy !== undefined) {
-    if (!isPlainObject(body.privacy)) {
-      throw new AppError(
-        'Please check your privacy settings.',
-        400,
-        ERROR_CODES.VALIDATION_ERROR
-      );
-    }
-    const privKeys = Object.keys(body.privacy);
-    for (const pk of privKeys) {
-      if (!ALLOWED_PRIVACY_KEYS.has(pk) || !ALLOWED_PRIVACY.has(body.privacy[pk])) {
-        throw new AppError(
-          'Please pick Everyone, My contacts, or Nobody.',
-          400,
-          ERROR_CODES.VALIDATION_ERROR
-        );
-      }
-      mongoSet[`settings.privacy.${pk}`] = body.privacy[pk];
-    }
+    Object.assign(mongoSet, validatePrivacyPatch(body.privacy));
   }
 
   if (Object.keys(mongoSet).length === 0) {
@@ -344,10 +455,14 @@ const validateSettingsPatch = (body) => {
 
 module.exports = {
   DEFAULT_SETTINGS,
+  ALLOWED_PRIVACY_KEYS,
   normalizeSettings,
   canViewerSeeField,
+  canViewerSeeLastSeen,
+  canViewerMessageOrRequest,
   formatUserForViewer,
   buildViewedProfile,
   getAcceptedContactIdSet,
+  validatePrivacyPatch,
   validateSettingsPatch,
 };

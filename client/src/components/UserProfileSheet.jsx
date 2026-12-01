@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '../utils/api';
+import { useAuth } from '../context/AuthContext';
+import { useSocket } from '../context/SocketContext';
 import { useToast } from '../context/ToastContext';
 import { getFriendlyErrorMessage } from '../utils/errorMessages';
 import {
@@ -57,6 +59,8 @@ export const UserProfileSheet = ({
   onBlockUser = null,
   onUnblockUser = null,
 }) => {
+  const { user: currentUser } = useAuth();
+  const { socket } = useSocket();
   const { toast } = useToast();
 
   const [loading, setLoading] = useState(true);
@@ -98,6 +102,20 @@ export const UserProfileSheet = ({
       loadProfile();
     }
   }, [isOpen, userId, loadProfile]);
+
+  // Refresh open profile immediately when target (or viewer for reciprocal lastSeen) updates privacy
+  useEffect(() => {
+    if (!socket || !isOpen || !userId) return undefined;
+
+    const handlePrivacyUpdated = ({ userId: updatedUserId } = {}) => {
+      if (!updatedUserId || updatedUserId === userId || updatedUserId === currentUser?._id) {
+        loadProfile();
+      }
+    };
+
+    socket.on('privacy:updated', handlePrivacyUpdated);
+    return () => socket.off('privacy:updated', handlePrivacyUpdated);
+  }, [socket, isOpen, userId, currentUser?._id, loadProfile]);
 
   // Focus sheet on open and restore trigger focus on close
   useEffect(() => {
@@ -320,7 +338,7 @@ export const UserProfileSheet = ({
         <div className="profile-sheet-header">
           <button
             type="button"
-            className="settings-nav-btn profile-sheet-back-btn"
+            className="settings-icon-btn profile-sheet-back-btn"
             onClick={onBack || onClose}
             aria-label={onBack ? 'Back' : 'Back to chat'}
           >
@@ -344,7 +362,7 @@ export const UserProfileSheet = ({
           <button
             ref={closeBtnRef}
             type="button"
-            className="settings-nav-btn"
+            className="settings-icon-btn"
             onClick={onClose}
             aria-label="Close profile"
           >
@@ -799,7 +817,7 @@ export const GroupMembersSheet = ({
         <div className="profile-sheet-header">
           <button
             type="button"
-            className="settings-nav-btn profile-sheet-back-btn"
+            className="settings-icon-btn profile-sheet-back-btn"
             onClick={onClose}
             aria-label="Back to chat"
           >
@@ -811,7 +829,7 @@ export const GroupMembersSheet = ({
           <button
             ref={closeBtnRef}
             type="button"
-            className="settings-nav-btn"
+            className="settings-icon-btn"
             onClick={onClose}
             aria-label="Close group info"
           >

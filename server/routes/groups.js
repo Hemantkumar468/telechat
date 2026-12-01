@@ -8,13 +8,15 @@ const {
   getMemberEntry,
   assertGroupMember,
   assertGroupAdmin,
-  populateGroupById,
+  populateRawGroupById,
   sanitizeGroupForViewer,
+  emitSanitizedGroupEvent,
   resolveValidNewMembers,
   createSystemMessageAndEmit,
 } = require('../utils/groupHelpers');
 const { getBlockedUserIdsFor } = require('../utils/relationship');
 const {
+  normalizeSettings,
   formatUserForViewer,
   getAcceptedContactIdSet,
 } = require('../utils/privacy');
@@ -138,17 +140,24 @@ router.post(
       `${req.user.name} created the group`
     );
 
-    const populatedGroup = await populateGroupById(group._id);
-    await hydrateAvatarUrls(populatedGroup);
-    const groupWithMeta = { ...populatedGroup, lastMessage };
+    const rawGroup = await populateRawGroupById(group._id);
+    const rawGroupWithMeta = { ...rawGroup, lastMessage };
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+    const sanitizedForCreator = await sanitizeGroupForViewer(
+      rawGroupWithMeta,
+      req.user._id,
+      viewerPrivacy
+    );
 
     if (io) {
-      io.to(roomName).emit('group:created', { group: groupWithMeta });
+      await emitSanitizedGroupEvent(io, rawGroupWithMeta, 'group:created', (g) => ({
+        group: g,
+      }));
     }
 
     res.status(201).json({
       success: true,
-      group: groupWithMeta,
+      group: sanitizedForCreator,
     });
   })
 );
@@ -197,8 +206,9 @@ router.get(
         return bTime - aTime;
       });
 
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
     const visibleGroups = await Promise.all(
-      enrichedGroups.map((g) => sanitizeGroupForViewer(g, req.user._id))
+      enrichedGroups.map((g) => sanitizeGroupForViewer(g, req.user._id, viewerPrivacy))
     );
 
     res.status(200).json({
@@ -217,8 +227,9 @@ router.get(
     assertValidObjectId(id, 'group ID');
 
     await assertGroupMember(id, req.user._id);
-    const populatedGroup = await populateGroupById(id);
-    const sanitizedGroup = await sanitizeGroupForViewer(populatedGroup, req.user._id);
+    const rawGroup = await populateRawGroupById(id);
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+    const sanitizedGroup = await sanitizeGroupForViewer(rawGroup, req.user._id, viewerPrivacy);
 
     res.status(200).json({
       success: true,
@@ -306,16 +317,19 @@ router.patch(
       );
     }
 
-    const populatedGroup = await populateGroupById(group._id);
+    const rawGroup = await populateRawGroupById(group._id);
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+    const sanitizedGroup = await sanitizeGroupForViewer(rawGroup, req.user._id, viewerPrivacy);
+
     if (io) {
-      io.to(getGroupRoomName(group._id)).emit('group:updated', {
-        group: populatedGroup,
-      });
+      await emitSanitizedGroupEvent(io, rawGroup, 'group:updated', (g) => ({
+        group: g,
+      }));
     }
 
     res.status(200).json({
       success: true,
-      group: populatedGroup,
+      group: sanitizedGroup,
     });
   })
 );
@@ -387,7 +401,7 @@ router.post(
     }
 
     const addedUsers = await User.find({ _id: { $in: newIds } })
-      .select('name email avatar avatarKey')
+      .select('name username bio email avatar avatarKey lastSeen settings createdAt')
       .lean();
     const addedNames = addedUsers.map((u) => u.name).join(', ');
 
@@ -398,20 +412,24 @@ router.post(
       `${req.user.name} added ${addedNames}`
     );
 
-    const populatedGroup = await populateGroupById(group._id);
-    await Promise.all([hydrateAvatarUrls(addedUsers), hydrateAvatarUrls(populatedGroup)]);
+    const rawGroup = await populateRawGroupById(group._id);
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+    const sanitizedGroup = await sanitizeGroupForViewer(rawGroup, req.user._id, viewerPrivacy);
 
     if (io) {
-      io.to(roomName).emit('group:member:added', {
+      const addedSet = new Set(newIds.map((uid) => uid.toString()));
+      await emitSanitizedGroupEvent(io, rawGroup, 'group:member:added', (g) => ({
         groupId: id,
-        addedUsers,
-        group: populatedGroup,
-      });
+        addedUsers: (g.members || [])
+          .map((m) => m.user)
+          .filter((u) => u && addedSet.has(u._id.toString())),
+        group: g,
+      }));
     }
 
     res.status(200).json({
       success: true,
-      group: populatedGroup,
+      group: sanitizedGroup,
     });
   })
 );
@@ -456,23 +474,30 @@ router.delete(
       `${req.user.name} removed ${removedUser?.name || 'a member'}`
     );
 
-    const populatedGroup = await populateGroupById(group._id);
+    const rawGroup = await populateRawGroupById(group._id);
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+    const sanitizedGroup = await sanitizeGroupForViewer(rawGroup, req.user._id, viewerPrivacy);
 
     if (io) {
-      // Emit to room and target user's personal room before evicting from room
-      io.to(roomName).to(userId).emit('group:member:removed', {
-        groupId: id,
-        userId,
-        removedBy: myId,
-        group: populatedGroup,
-      });
-      // Immediately evict all connected sockets of the removed user from the group room
+      // Emit privacy-filtered group updates before evicting removed user from the room
+      await emitSanitizedGroupEvent(
+        io,
+        rawGroup,
+        'group:member:removed',
+        (g) => ({
+          groupId: id,
+          userId,
+          removedBy: myId,
+          group: g,
+        }),
+        [userId]
+      );
       await io.in(userId).socketsLeave(roomName);
     }
 
     res.status(200).json({
       success: true,
-      group: populatedGroup,
+      group: sanitizedGroup,
     });
   })
 );
@@ -541,20 +566,30 @@ router.post(
       `${req.user.name} left the group`
     );
 
-    const populatedGroup = await populateGroupById(group._id);
+    const rawGroup = await populateRawGroupById(group._id);
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+    const sanitizedGroup = await sanitizeGroupForViewer(rawGroup, req.user._id, viewerPrivacy);
 
     if (io) {
-      io.to(roomName).to(myId).emit('group:member:removed', {
-        groupId: id,
-        userId: myId,
-        left: true,
-        promotedAdminId,
-        group: populatedGroup,
-      });
+      await emitSanitizedGroupEvent(
+        io,
+        rawGroup,
+        'group:member:removed',
+        (g) => ({
+          groupId: id,
+          userId: myId,
+          left: true,
+          promotedAdminId,
+          group: g,
+        }),
+        [myId]
+      );
       await io.in(myId).socketsLeave(roomName);
 
       if (promotedAdminId) {
-        io.to(roomName).emit('group:updated', { group: populatedGroup });
+        await emitSanitizedGroupEvent(io, rawGroup, 'group:updated', (g) => ({
+          group: g,
+        }));
       }
     }
 
@@ -562,7 +597,7 @@ router.post(
       success: true,
       groupDeleted: false,
       promotedAdminId,
-      group: populatedGroup,
+      group: sanitizedGroup,
     });
   })
 );
@@ -594,8 +629,14 @@ router.patch(
     }
 
     if (nextRole === targetEntry.role) {
-      const currentPopulated = await populateGroupById(group._id);
-      return res.status(200).json({ success: true, group: currentPopulated });
+      const currentRaw = await populateRawGroupById(group._id);
+      const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+      const sanitizedCurrent = await sanitizeGroupForViewer(
+        currentRaw,
+        req.user._id,
+        viewerPrivacy
+      );
+      return res.status(200).json({ success: true, group: sanitizedCurrent });
     }
 
     if (nextRole === 'member' && targetEntry.role === 'admin') {
@@ -624,17 +665,19 @@ router.patch(
         : `${req.user.name} removed ${targetUser?.name || 'a member'} from admins`
     );
 
-    const populatedGroup = await populateGroupById(group._id);
+    const rawGroup = await populateRawGroupById(group._id);
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+    const sanitizedGroup = await sanitizeGroupForViewer(rawGroup, req.user._id, viewerPrivacy);
 
     if (io) {
-      io.to(getGroupRoomName(group._id)).emit('group:updated', {
-        group: populatedGroup,
-      });
+      await emitSanitizedGroupEvent(io, rawGroup, 'group:updated', (g) => ({
+        group: g,
+      }));
     }
 
     res.status(200).json({
       success: true,
-      group: populatedGroup,
+      group: sanitizedGroup,
     });
   })
 );
@@ -668,6 +711,7 @@ router.get(
     ]);
 
     const myIdStr = req.user._id.toString();
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
     const blockedSet = new Set(blockedIds);
     const sanitizedMessages = messagesDesc.reverse().map((msg) => {
       if (!msg.sender || !msg.sender._id) return msg;
@@ -680,6 +724,7 @@ router.get(
             : formatUserForViewer(msg.sender, {
                 isContact: contactSet.has(senderId),
                 isBlocked: blockedSet.has(senderId),
+                viewerPrivacy,
               }),
       };
     });

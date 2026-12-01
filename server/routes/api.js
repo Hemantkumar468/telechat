@@ -30,7 +30,12 @@ const {
   validateUploadedFile,
 } = require('../utils/mediaValidation');
 const { assertGroupMember } = require('../utils/groupHelpers');
-const { formatUserForViewer, buildViewedProfile } = require('../utils/privacy');
+const {
+  normalizeSettings,
+  canViewerMessageOrRequest,
+  formatUserForViewer,
+  buildViewedProfile,
+} = require('../utils/privacy');
 const { syncUserPresence, isUserOnline } = require('../socket/socketHandler');
 const groupRoutes = require('./groups');
 const settingsRoutes = require('./settings');
@@ -205,6 +210,8 @@ router.get(
       connectionByPartner.set(partnerId, conn);
     });
 
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+
     const enrichedUsers = users.map((u) => {
       const conn = connectionByPartner.get(u._id.toString());
       let relationship = 'none';
@@ -226,12 +233,14 @@ router.get(
       const formatted = formatUserForViewer(u, {
         isContact: relationship === 'accepted',
         isBlocked: false,
+        viewerPrivacy,
       });
 
       return {
         ...formatted,
         relationship,
         requestId,
+        allowRequests: canViewerMessageOrRequest(u, relationship === 'accepted', false),
       };
     });
 
@@ -291,11 +300,14 @@ router.get(
           : 'incoming_pending';
     }
 
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+
     const profile = buildViewedProfile(targetUser, {
       isContact,
       isBlocked,
       isSelf,
       isOnline: !isBlocked && isUserOnline(targetId),
+      viewerPrivacy,
     });
 
     await hydrateAvatarUrls(profile);
@@ -347,6 +359,10 @@ router.get(
       blockedByMe,
       isMuted,
       canMessage: !isBlocked && isContact,
+      allowRequests:
+        !isBlocked &&
+        !isSelf &&
+        canViewerMessageOrRequest(targetUser, isContact, false),
       profile,
       sharedMedia,
     });
@@ -423,6 +439,7 @@ router.get(
       .populate('recipient', 'name username bio email avatar avatarKey lastSeen settings createdAt')
       .lean();
 
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
     const contacts = acceptedConnections
       .map((conn) => {
         const partner =
@@ -431,7 +448,11 @@ router.get(
           return null;
         }
         return {
-          ...formatUserForViewer(partner, { isContact: true, isBlocked: false }),
+          ...formatUserForViewer(partner, {
+            isContact: true,
+            isBlocked: false,
+            viewerPrivacy,
+          }),
           connectionId: conn._id,
         };
       })
@@ -462,11 +483,15 @@ router.get(
       .sort({ createdAt: -1 })
       .lean();
 
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
     const visibleRequests = requests
       .filter((r) => r.requester && !blockedSet.has(r.requester._id.toString()))
       .map((r) => ({
         ...r,
-        requester: formatUserForViewer(r.requester, { isContact: false }),
+        requester: formatUserForViewer(r.requester, {
+          isContact: false,
+          viewerPrivacy,
+        }),
       }));
 
     await hydrateAvatarUrls(visibleRequests);
@@ -493,11 +518,15 @@ router.get(
       .sort({ createdAt: -1 })
       .lean();
 
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
     const visibleRequests = requests
       .filter((r) => r.recipient && !blockedSet.has(r.recipient._id.toString()))
       .map((r) => ({
         ...r,
-        recipient: formatUserForViewer(r.recipient, { isContact: false }),
+        recipient: formatUserForViewer(r.recipient, {
+          isContact: false,
+          viewerPrivacy,
+        }),
       }));
 
     await hydrateAvatarUrls(visibleRequests);
@@ -527,8 +556,8 @@ router.post(
       );
     }
 
-    const targetExists = await User.exists({ _id: targetId });
-    if (!targetExists) {
+    const targetUser = await User.findById(targetId).select('settings').lean();
+    if (!targetUser) {
       throw createHttpError(404, 'This user could not be found.', ERROR_CODES.USER_NOT_FOUND);
     }
 
@@ -546,6 +575,8 @@ router.post(
 
     const pairKey = Connection.buildPairKey(myId, targetId);
     const io = req.app.get('io');
+    const myPrivacy = normalizeSettings(req.user.settings).privacy;
+    const targetPrivacy = normalizeSettings(targetUser.settings).privacy;
 
     // Helper to auto-accept when the other user already sent a pending request to me
     const acceptExistingMutualRequest = async (existingConn) => {
@@ -553,25 +584,36 @@ router.post(
       await existingConn.save();
 
       const populated = await Connection.findById(existingConn._id)
-        .populate('requester', 'name email avatar avatarKey createdAt')
-        .populate('recipient', 'name email avatar avatarKey createdAt')
+        .populate('requester', 'name username bio email avatar avatarKey lastSeen settings createdAt')
+        .populate('recipient', 'name username bio email avatar avatarKey lastSeen settings createdAt')
         .lean();
 
-      const safeReq = {
+      const reqForMe = {
         ...populated,
-        requester: formatUserForViewer(populated.requester, { isContact: true }),
-        recipient: formatUserForViewer(populated.recipient, { isContact: true }),
+        requester: formatUserForViewer(populated.requester, {
+          isContact: true,
+          viewerPrivacy: myPrivacy,
+        }),
+        recipient: formatUserForViewer(populated.recipient, { isSelf: true }),
       };
-      await hydrateAvatarUrls(safeReq);
+      const reqForTarget = {
+        ...populated,
+        requester: formatUserForViewer(populated.requester, { isSelf: true }),
+        recipient: formatUserForViewer(populated.recipient, {
+          isContact: true,
+          viewerPrivacy: targetPrivacy,
+        }),
+      };
+      await Promise.all([hydrateAvatarUrls(reqForMe), hydrateAvatarUrls(reqForTarget)]);
 
       if (io) {
         io.to(targetId).emit('request:accepted', {
-          request: safeReq,
-          contact: safeReq.recipient,
+          request: reqForTarget,
+          contact: reqForTarget.recipient,
         });
         io.to(myId).emit('request:accepted', {
-          request: safeReq,
-          contact: safeReq.requester,
+          request: reqForMe,
+          contact: reqForMe.requester,
         });
         await Promise.all([syncUserPresence(io, myId), syncUserPresence(io, targetId)]);
       }
@@ -579,7 +621,7 @@ router.post(
       return res.status(200).json({
         success: true,
         autoAccepted: true,
-        request: safeReq,
+        request: reqForMe,
       });
     };
 
@@ -606,6 +648,14 @@ router.post(
         return acceptExistingMutualRequest(connection);
       }
 
+      if (!canViewerMessageOrRequest(targetUser, false, false)) {
+        throw createHttpError(
+          403,
+          'This person only accepts chat requests from contacts.',
+          ERROR_CODES.NOT_ALLOWED
+        );
+      }
+
       // Previously rejected -> allow sending a fresh request
       connection.requester = req.user._id;
       connection.recipient = targetId;
@@ -613,6 +663,14 @@ router.post(
       connection.createdAt = new Date();
       await connection.save();
     } else {
+      if (!canViewerMessageOrRequest(targetUser, false, false)) {
+        throw createHttpError(
+          403,
+          'This person only accepts chat requests from contacts.',
+          ERROR_CODES.NOT_ALLOWED
+        );
+      }
+
       try {
         connection = await Connection.create({
           requester: req.user._id,
@@ -638,24 +696,35 @@ router.post(
     }
 
     const populated = await Connection.findById(connection._id)
-      .populate('requester', 'name email avatar avatarKey createdAt')
-      .populate('recipient', 'name email avatar avatarKey createdAt')
+      .populate('requester', 'name username bio email avatar avatarKey lastSeen settings createdAt')
+      .populate('recipient', 'name username bio email avatar avatarKey lastSeen settings createdAt')
       .lean();
 
-    const safePopulated = {
+    const safeForMe = {
       ...populated,
-      requester: formatUserForViewer(populated.requester, { isContact: false }),
-      recipient: formatUserForViewer(populated.recipient, { isContact: false }),
+      requester: formatUserForViewer(populated.requester, { isSelf: true }),
+      recipient: formatUserForViewer(populated.recipient, {
+        isContact: false,
+        viewerPrivacy: myPrivacy,
+      }),
     };
-    await hydrateAvatarUrls(safePopulated);
+    const safeForTarget = {
+      ...populated,
+      requester: formatUserForViewer(populated.requester, {
+        isContact: false,
+        viewerPrivacy: targetPrivacy,
+      }),
+      recipient: formatUserForViewer(populated.recipient, { isSelf: true }),
+    };
+    await Promise.all([hydrateAvatarUrls(safeForMe), hydrateAvatarUrls(safeForTarget)]);
 
     if (io) {
-      io.to(targetId).emit('request:received', { request: safePopulated });
+      io.to(targetId).emit('request:received', { request: safeForTarget });
     }
 
     res.status(201).json({
       success: true,
-      request: safePopulated,
+      request: safeForMe,
     });
   })
 );
@@ -712,29 +781,43 @@ router.patch(
       .populate('recipient', 'name username bio email avatar avatarKey lastSeen settings createdAt')
       .lean();
 
-    const safeReq = {
+    const myPrivacy = normalizeSettings(req.user.settings).privacy;
+    const requesterPrivacy = normalizeSettings(populated.requester?.settings).privacy;
+
+    const safeForMe = {
       ...populated,
-      requester: formatUserForViewer(populated.requester, { isContact: true }),
-      recipient: formatUserForViewer(populated.recipient, { isContact: true }),
+      requester: formatUserForViewer(populated.requester, {
+        isContact: true,
+        viewerPrivacy: myPrivacy,
+      }),
+      recipient: formatUserForViewer(populated.recipient, { isSelf: true }),
     };
-    await hydrateAvatarUrls(safeReq);
+    const safeForRequester = {
+      ...populated,
+      requester: formatUserForViewer(populated.requester, { isSelf: true }),
+      recipient: formatUserForViewer(populated.recipient, {
+        isContact: true,
+        viewerPrivacy: requesterPrivacy,
+      }),
+    };
+    await Promise.all([hydrateAvatarUrls(safeForMe), hydrateAvatarUrls(safeForRequester)]);
 
     const io = req.app.get('io');
     if (io) {
       io.to(requesterId).emit('request:accepted', {
-        request: safeReq,
-        contact: safeReq.recipient,
+        request: safeForRequester,
+        contact: safeForRequester.recipient,
       });
       io.to(myId).emit('request:accepted', {
-        request: safeReq,
-        contact: safeReq.requester,
+        request: safeForMe,
+        contact: safeForMe.requester,
       });
       await Promise.all([syncUserPresence(io, myId), syncUserPresence(io, requesterId)]);
     }
 
     res.status(200).json({
       success: true,
-      request: safeReq,
+      request: safeForMe,
     });
   })
 );

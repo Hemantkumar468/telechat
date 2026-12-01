@@ -3,7 +3,11 @@ const Group = require('../models/Group');
 const User = require('../models/User');
 const Message = require('../models/Message');
 const { assertCanChat, getBlockBetween, getBlockedUserIdsFor } = require('./relationship');
-const { formatUserForViewer, getAcceptedContactIdSet } = require('./privacy');
+const {
+  normalizeSettings,
+  formatUserForViewer,
+  getAcceptedContactIdSet,
+} = require('./privacy');
 const { AppError, ERROR_CODES, defaultCodeForStatus } = require('./AppError');
 const { hydrateAvatarUrls, hydrateMessageMedia } = require('./s3Media');
 
@@ -65,27 +69,37 @@ const isUserGroupMember = async (groupId, userId) => {
 };
 
 /**
- * Populates a Group's member user info and createdBy user info.
+ * Populates a Group's member user info and createdBy user info without pre-hydrating
+ * hidden avatar keys (so privacy filtering can strip them per viewer first).
  */
-const populateGroupById = async (groupId) => {
-  const populated = await Group.findById(groupId)
+const populateRawGroupById = async (groupId) =>
+  Group.findById(groupId)
     .populate('members.user', 'name username bio email avatar avatarKey lastSeen settings createdAt')
-    .populate('createdBy', 'name username bio email avatar avatarKey lastSeen settings')
+    .populate('createdBy', 'name username bio email avatar avatarKey lastSeen settings createdAt')
     .lean();
+
+const populateGroupById = async (groupId) => {
+  const populated = await populateRawGroupById(groupId);
   return hydrateAvatarUrls(populated);
 };
 
 /**
- * Applies viewer privacy rules (profilePhoto, lastSeen, onlineStatus, blocks)
+ * Applies viewer privacy rules (profilePhoto, bio, email, lastSeen, onlineStatus, blocks)
  * to all populated user objects inside a group (and optional lastMessage.sender).
  */
-const sanitizeGroupForViewer = async (group, viewerUserId) => {
+const sanitizeGroupForViewer = async (group, viewerUserId, viewerPrivacy = null) => {
   if (!group) return null;
   const viewerIdStr = viewerUserId.toString();
 
-  const [contactSet, blockedIds] = await Promise.all([
+  const [contactSet, blockedIds, resolvedViewerPrivacy] = await Promise.all([
     getAcceptedContactIdSet(viewerUserId),
     getBlockedUserIdsFor(viewerUserId),
+    viewerPrivacy
+      ? Promise.resolve(viewerPrivacy)
+      : User.findById(viewerUserId)
+          .select('settings')
+          .lean()
+          .then((doc) => normalizeSettings(doc?.settings).privacy),
   ]);
   const blockedSet = new Set(blockedIds);
 
@@ -98,6 +112,7 @@ const sanitizeGroupForViewer = async (group, viewerUserId) => {
     return formatUserForViewer(u, {
       isContact: contactSet.has(uid),
       isBlocked: blockedSet.has(uid),
+      viewerPrivacy: resolvedViewerPrivacy,
     });
   };
 
@@ -122,11 +137,34 @@ const sanitizeGroupForViewer = async (group, viewerUserId) => {
 };
 
 /**
- * Validates and deduplicates candidate member IDs:
- * - Valid ObjectIds & existing Users
- * - Accepted contacts of actingUserId with no block either way
- * - No block with groupCreatorId (when different from actingUserId)
- * - Skips duplicates or users already in existingMemberSet
+ * Emits a group socket event to each member's personal room with per-viewer privacy
+ * enforcement so hidden member fields (photo, bio, email, lastSeen) never leak.
+ */
+const emitSanitizedGroupEvent = async (
+  io,
+  rawGroup,
+  eventName,
+  buildPayload,
+  extraRecipientIds = []
+) => {
+  if (!io || !rawGroup) return;
+
+  const recipientSet = new Set(extraRecipientIds.map((id) => id.toString()));
+  (rawGroup.members || []).forEach((m) => {
+    const memberId = m.user?._id ? m.user._id.toString() : m.user?.toString();
+    if (memberId) recipientSet.add(memberId);
+  });
+
+  await Promise.all(
+    Array.from(recipientSet).map(async (viewerId) => {
+      const sanitizedGroup = await sanitizeGroupForViewer(rawGroup, viewerId);
+      io.to(viewerId).emit(eventName, buildPayload(sanitizedGroup, viewerId));
+    })
+  );
+};
+
+/**
+ * Validates and deduplicates candidate member IDs.
  */
 const resolveValidNewMembers = async (
   actingUserId,
@@ -157,7 +195,7 @@ const resolveValidNewMembers = async (
       );
     }
     if (seen.has(idStr)) {
-      continue; // Deduplicate silently
+      continue;
     }
     seen.add(idStr);
     uniqueNewIds.push(idStr);
@@ -173,10 +211,8 @@ const resolveValidNewMembers = async (
       );
     }
 
-    // Must be an accepted contact of the acting creator/admin with no block either way
     await assertCanChat(actingIdStr, memberId);
 
-    // Also reject anyone who has a block with the group's original creator
     if (creatorIdStr !== actingIdStr) {
       const creatorBlock = await getBlockBetween(creatorIdStr, memberId);
       if (creatorBlock) {
@@ -189,7 +225,8 @@ const resolveValidNewMembers = async (
 };
 
 /**
- * Persists a group system message in MongoDB and broadcasts it to the group room.
+ * Persists a group system message in MongoDB and broadcasts privacy-filtered sender
+ * payloads per member.
  */
 const createSystemMessageAndEmit = async (io, groupId, actorUserId, text) => {
   const sysMsg = await Message.create({
@@ -200,15 +237,49 @@ const createSystemMessageAndEmit = async (io, groupId, actorUserId, text) => {
     seen: false,
   });
 
-  await sysMsg.populate('sender', 'name email avatar avatarKey');
-  const messageData = sysMsg.toObject();
-  await hydrateAvatarUrls(messageData);
+  await sysMsg.populate(
+    'sender',
+    'name username bio email avatar avatarKey lastSeen settings createdAt'
+  );
+  const rawMessage = sysMsg.toObject();
+  const rawSender = rawMessage.sender;
 
   if (io) {
-    io.to(getGroupRoomName(groupId)).emit('group:message:receive', messageData);
+    const groupDoc = await Group.findById(groupId).select('members').lean();
+    const memberIds = (groupDoc?.members || []).map((m) => m.user.toString());
+    const [actorContacts, actorBlockedIds, memberDocs] = await Promise.all([
+      getAcceptedContactIdSet(actorUserId),
+      getBlockedUserIdsFor(actorUserId),
+      User.find({ _id: { $in: memberIds } }).select('settings').lean(),
+    ]);
+    const blockedSet = new Set(actorBlockedIds);
+    const viewerPrivacyById = new Map(
+      memberDocs.map((u) => [u._id.toString(), normalizeSettings(u.settings).privacy])
+    );
+
+    await Promise.all(
+      memberIds.map(async (viewerId) => {
+        const senderFormatted =
+          viewerId === actorUserId.toString()
+            ? formatUserForViewer(rawSender, { isSelf: true })
+            : formatUserForViewer(rawSender, {
+                isContact: actorContacts.has(viewerId),
+                isBlocked: blockedSet.has(viewerId),
+                viewerPrivacy: viewerPrivacyById.get(viewerId),
+              });
+        const msgForViewer = { ...rawMessage, sender: senderFormatted };
+        await hydrateAvatarUrls(msgForViewer);
+        io.to(viewerId).emit('group:message:receive', msgForViewer);
+      })
+    );
   }
 
-  return messageData;
+  const selfMessage = {
+    ...rawMessage,
+    sender: formatUserForViewer(rawSender, { isSelf: true }),
+  };
+  await hydrateAvatarUrls(selfMessage);
+  return selfMessage;
 };
 
 module.exports = {
@@ -217,8 +288,10 @@ module.exports = {
   assertGroupMember,
   assertGroupAdmin,
   isUserGroupMember,
+  populateRawGroupById,
   populateGroupById,
   sanitizeGroupForViewer,
+  emitSanitizedGroupEvent,
   resolveValidNewMembers,
   createSystemMessageAndEmit,
 };

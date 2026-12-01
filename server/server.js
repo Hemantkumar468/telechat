@@ -1,4 +1,22 @@
 require('dotenv').config({ path: `${__dirname}/.env` });
+
+const REQUIRED_ENV_VARS = [
+  'MONGO_URI',
+  'JWT_SECRET',
+  'GOOGLE_CLIENT_ID',
+  'GOOGLE_CLIENT_SECRET',
+];
+
+const missingEnvVars = REQUIRED_ENV_VARS.filter(
+  (name) => !String(process.env[name] || '').trim()
+);
+if (missingEnvVars.length > 0) {
+  console.error(
+    `Startup error — missing required environment variable(s): ${missingEnvVars.join(', ')}`
+  );
+  process.exit(1);
+}
+
 const http = require('http');
 const express = require('express');
 const cors = require('cors');
@@ -19,7 +37,18 @@ const app = express();
 const server = http.createServer(app);
 
 const isProduction = process.env.NODE_ENV === 'production';
-const clientUrl = process.env.CLIENT_URL || 'http://localhost:5173';
+const clientUrl = (process.env.CLIENT_URL || 'http://localhost:5173').replace(/\/+$/, '');
+
+if (isProduction) {
+  const missingProdConfig = ['CLIENT_URL', 'GOOGLE_CALLBACK_URL'].filter(
+    (name) => !String(process.env[name] || '').trim()
+  );
+  if (missingProdConfig.length > 0) {
+    console.warn(
+      `Startup warning — missing recommended production environment variable(s): ${missingProdConfig.join(', ')}`
+    );
+  }
+}
 
 // Trust the first reverse proxy (required on Render for secure cookies & rate limiting)
 app.set('trust proxy', 1);
@@ -123,15 +152,6 @@ app.use(errorHandler);
 const PORT = process.env.PORT || 5000;
 
 const startServer = async () => {
-  if (!process.env.JWT_SECRET) {
-    console.error('Missing JWT_SECRET environment variable.');
-    process.exit(1);
-  }
-  if (!process.env.MONGO_URI) {
-    console.error('Missing MONGO_URI environment variable.');
-    process.exit(1);
-  }
-
   logS3StartupStatus();
 
   try {

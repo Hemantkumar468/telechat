@@ -7,11 +7,12 @@ const { verifyTokenAndGetUser } = require('../middleware/authMiddleware');
 const { canUsersChat, getBlockedUserIdsFor } = require('../utils/relationship');
 const { validateOutgoingMessageContent } = require('../utils/mediaValidation');
 const { getGroupRoomName, isUserGroupMember } = require('../utils/groupHelpers');
-const { hydrateMessageMedia } = require('../utils/s3Media');
+const { hydrateMessageMedia, hydrateAvatarUrls } = require('../utils/s3Media');
 const { ERROR_CODES } = require('../utils/AppError');
 const {
   normalizeSettings,
   canViewerSeeField,
+  formatUserForViewer,
   getAcceptedContactIdSet,
 } = require('../utils/privacy');
 
@@ -78,6 +79,29 @@ const syncUserPresence = async (io, targetUserId) => {
     }
   } catch (err) {
     console.error('Failed to sync user presence:', err.message);
+  }
+};
+
+/**
+ * Notifies non-blocked connected viewers that targetUserId changed their privacy settings
+ * so open chats, contact lists, and profile drawers refresh immediately without exposing settings.
+ */
+const emitPrivacyUpdated = async (io, targetUserId) => {
+  if (!io || !targetUserId) return;
+  const targetIdStr = targetUserId.toString();
+
+  try {
+    const blockedIds = await getBlockedUserIdsFor(targetIdStr);
+    const blockedSet = new Set(blockedIds);
+
+    io.to(targetIdStr).emit('privacy:updated', { userId: targetIdStr });
+
+    for (const viewerId of onlineUsers.keys()) {
+      if (viewerId === targetIdStr || blockedSet.has(viewerId)) continue;
+      io.to(viewerId).emit('privacy:updated', { userId: targetIdStr });
+    }
+  } catch (err) {
+    console.error('Failed to emit privacy:updated:', err.message);
   }
 };
 
@@ -318,8 +342,10 @@ const initializeSocket = (io) => {
         }
 
         // Re-check group membership in MongoDB (handles removed/left users still connected)
-        const isMember = await isUserGroupMember(groupId, senderId);
-        if (!isMember) {
+        const groupDoc = await Group.findOne({ _id: groupId, 'members.user': senderId })
+          .select('members')
+          .lean();
+        if (!groupDoc) {
           return sendSocketError(
             socket,
             ack,
@@ -339,12 +365,56 @@ const initializeSocket = (io) => {
           seen: false,
         });
 
-        await savedMessage.populate('sender', 'name username email avatar avatarKey');
-        const messageData = await hydrateMessageMedia(savedMessage);
+        await savedMessage.populate(
+          'sender',
+          'name username bio email avatar avatarKey lastSeen settings createdAt'
+        );
+        const rawSender = savedMessage.sender;
+        const baseMessage = await hydrateMessageMedia(savedMessage);
 
-        io.to(getGroupRoomName(groupId)).emit('group:message:receive', messageData);
+        const memberIds = (groupDoc.members || []).map((m) => m.user.toString());
+        const onlineMemberIds = memberIds.filter(
+          (mid) => mid !== senderId && onlineUsers.has(mid)
+        );
 
-        return ack({ success: true, message: messageData });
+        const [senderContactSet, senderBlockedIds, recipientDocs] = await Promise.all([
+          getAcceptedContactIdSet(senderId),
+          getBlockedUserIdsFor(senderId),
+          onlineMemberIds.length > 0
+            ? User.find({ _id: { $in: onlineMemberIds } }).select('settings').lean()
+            : Promise.resolve([]),
+        ]);
+        const blockedSet = new Set(senderBlockedIds);
+        const viewerPrivacyById = new Map(
+          recipientDocs.map((doc) => [
+            doc._id.toString(),
+            normalizeSettings(doc.settings).privacy,
+          ])
+        );
+
+        const senderMessageData = {
+          ...baseMessage,
+          sender: formatUserForViewer(rawSender, { isSelf: true }),
+        };
+        await hydrateAvatarUrls(senderMessageData);
+        io.to(senderId).emit('group:message:receive', senderMessageData);
+
+        await Promise.all(
+          onlineMemberIds.map(async (viewerId) => {
+            const memberPayload = {
+              ...baseMessage,
+              sender: formatUserForViewer(rawSender, {
+                isContact: senderContactSet.has(viewerId),
+                isBlocked: blockedSet.has(viewerId),
+                viewerPrivacy: viewerPrivacyById.get(viewerId),
+              }),
+            };
+            await hydrateAvatarUrls(memberPayload);
+            io.to(viewerId).emit('group:message:receive', memberPayload);
+          })
+        );
+
+        return ack({ success: true, message: senderMessageData });
       } catch (error) {
         console.error('Socket group:message:send error:', error.message);
         return sendSocketError(
@@ -470,6 +540,7 @@ const isUserOnline = (targetUserId) => {
 };
 
 initializeSocket.syncUserPresence = syncUserPresence;
+initializeSocket.emitPrivacyUpdated = emitPrivacyUpdated;
 initializeSocket.isUserOnline = isUserOnline;
 
 module.exports = initializeSocket;

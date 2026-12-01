@@ -71,12 +71,22 @@ const userSchema = new mongoose.Schema({
       preview: { type: Boolean, default: true },
     },
     privacy: {
-      lastSeen: {
+      profilePhoto: {
         type: String,
         enum: PRIVACY_LEVELS,
         default: 'everyone',
       },
-      profilePhoto: {
+      bio: {
+        type: String,
+        enum: PRIVACY_LEVELS,
+        default: 'everyone',
+      },
+      email: {
+        type: String,
+        enum: PRIVACY_LEVELS,
+        default: 'contacts',
+      },
+      lastSeen: {
         type: String,
         enum: PRIVACY_LEVELS,
         default: 'everyone',
@@ -84,6 +94,11 @@ const userSchema = new mongoose.Schema({
       onlineStatus: {
         type: String,
         enum: PRIVACY_LEVELS,
+        default: 'everyone',
+      },
+      whoCanMessageMe: {
+        type: String,
+        enum: ['everyone', 'contacts'],
         default: 'everyone',
       },
     },

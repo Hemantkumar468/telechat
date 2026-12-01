@@ -21,14 +21,16 @@ const {
 const {
   normalizeSettings,
   formatUserForViewer,
+  validatePrivacyPatch,
   validateSettingsPatch,
 } = require('../utils/privacy');
 const {
   getGroupRoomName,
-  populateGroupById,
+  populateRawGroupById,
+  emitSanitizedGroupEvent,
   createSystemMessageAndEmit,
 } = require('../utils/groupHelpers');
-const { syncUserPresence } = require('../socket/socketHandler');
+const { syncUserPresence, emitPrivacyUpdated } = require('../socket/socketHandler');
 const { AppError, ERROR_CODES, defaultCodeForStatus } = require('../utils/AppError');
 
 const router = express.Router();
@@ -102,11 +104,74 @@ router.patch(
       if (mongoSet['settings.privacy.onlineStatus'] !== undefined) {
         await syncUserPresence(io, myId);
       }
+
+      const hasPrivacyChange = Object.keys(mongoSet).some((k) =>
+        k.startsWith('settings.privacy.')
+      );
+      if (hasPrivacyChange) {
+        await emitPrivacyUpdated(io, myId);
+      }
     }
 
     res.status(200).json({
       success: true,
       settings: formattedUser.settings,
+      user: formattedUser,
+    });
+  })
+);
+
+// @route   GET /api/settings/privacy
+// @desc    Returns the logged-in user's normalized privacy settings (JWT user ID)
+router.get(
+  '/settings/privacy',
+  asyncHandler(async (req, res) => {
+    const settings = normalizeSettings(req.user.settings);
+    res.status(200).json({
+      success: true,
+      privacy: settings.privacy,
+    });
+  })
+);
+
+// @route   PATCH /api/settings/privacy
+// @desc    Validates whitelisted privacy options, updates DB, syncs presence, emits privacy:updated
+router.patch(
+  '/settings/privacy',
+  asyncHandler(async (req, res) => {
+    const mongoSet = validatePrivacyPatch(req.body);
+
+    const updatedUser = await User.findByIdAndUpdate(
+      req.user._id,
+      { $set: mongoSet },
+      { new: true, runValidators: true }
+    ).select('-__v');
+
+    if (!updatedUser) {
+      throw createHttpError(404, 'Account not found.', ERROR_CODES.USER_NOT_FOUND);
+    }
+
+    const formattedUser = formatUserForViewer(updatedUser, { isSelf: true });
+    await hydrateAvatarUrls(formattedUser);
+    const io = req.app.get('io');
+    const myId = req.user._id.toString();
+
+    if (io) {
+      io.to(myId).emit('settings:updated', {
+        settings: formattedUser.settings,
+        user: formattedUser,
+      });
+
+      if (mongoSet['settings.privacy.onlineStatus'] !== undefined) {
+        await syncUserPresence(io, myId);
+      }
+
+      await emitPrivacyUpdated(io, myId);
+    }
+
+    res.status(200).json({
+      success: true,
+      privacy: formattedUser.settings.privacy,
       user: formattedUser,
     });
   })
@@ -436,17 +501,25 @@ router.delete(
       );
 
       if (io) {
-        const populatedGroup = await populateGroupById(group._id);
-        io.to(roomName).emit('group:member:removed', {
-          groupId: groupIdStr,
-          userId: myId,
-          left: true,
-          promotedAdminId,
-          group: populatedGroup,
-        });
+        const rawGroup = await populateRawGroupById(group._id);
+        await emitSanitizedGroupEvent(
+          io,
+          rawGroup,
+          'group:member:removed',
+          (g) => ({
+            groupId: groupIdStr,
+            userId: myId,
+            left: true,
+            promotedAdminId,
+            group: g,
+          }),
+          [myId]
+        );
         await io.in(myId).socketsLeave(roomName);
         if (promotedAdminId) {
-          io.to(roomName).emit('group:updated', { group: populatedGroup });
+          await emitSanitizedGroupEvent(io, rawGroup, 'group:updated', (g) => ({
+            group: g,
+          }));
         }
       }
     }

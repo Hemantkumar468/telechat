@@ -31,6 +31,7 @@ export const SETTINGS_COPY = {
   rows: {
     editProfile: 'Edit profile',
     viewProfile: 'View profile',
+    privacy: 'Privacy',
     blockedUsers: 'Blocked users',
     logout: 'Log out',
   },
@@ -66,6 +67,83 @@ export const SETTINGS_COPY = {
     noUsername: 'Not set',
     bioLabel: 'Bio',
     noBio: 'No bio added yet.',
+  },
+
+  privacy: {
+    title: 'Privacy',
+    subtitle: 'Control who can see your profile details and contact you.',
+    loading: 'Loading privacy settings...',
+    loadFailed: 'Could not load privacy settings. Please try again.',
+    saveFailed: 'Could not update your privacy setting. Please try again.',
+    savedToast: 'Privacy updated.',
+    retryBtn: 'Try again',
+    previewTitle: 'Always hidden preview',
+    previewSubtitle: 'Live preview of what contacts and non-contacts can see.',
+    contactsLabel: 'Your contacts see',
+    strangersLabel: 'Non-contacts see',
+    nothingHidden: 'Nothing is always hidden',
+    alwaysHiddenLabel: 'Always hidden from everyone:',
+    fields: [
+      {
+        key: 'profilePhoto',
+        label: 'Profile photo',
+        description: 'Who can see your profile photo',
+        options: [
+          { value: 'everyone', label: 'Everyone' },
+          { value: 'contacts', label: 'Contacts' },
+          { value: 'nobody', label: 'Nobody' },
+        ],
+      },
+      {
+        key: 'bio',
+        label: 'Bio',
+        description: 'Who can see your bio',
+        options: [
+          { value: 'everyone', label: 'Everyone' },
+          { value: 'contacts', label: 'Contacts' },
+          { value: 'nobody', label: 'Nobody' },
+        ],
+      },
+      {
+        key: 'email',
+        label: 'Email',
+        description: 'Who can see your email address',
+        options: [
+          { value: 'everyone', label: 'Everyone' },
+          { value: 'contacts', label: 'Contacts' },
+          { value: 'nobody', label: 'Nobody' },
+        ],
+      },
+      {
+        key: 'lastSeen',
+        label: 'Last seen',
+        description: "Who can see your last seen time (if hidden, you also won't see others' last seen)",
+        options: [
+          { value: 'everyone', label: 'Everyone' },
+          { value: 'contacts', label: 'Contacts' },
+          { value: 'nobody', label: 'Nobody' },
+        ],
+      },
+      {
+        key: 'onlineStatus',
+        label: 'Online status',
+        description: 'Who can see when you are online right now',
+        options: [
+          { value: 'everyone', label: 'Everyone' },
+          { value: 'contacts', label: 'Contacts' },
+          { value: 'nobody', label: 'Nobody' },
+        ],
+      },
+      {
+        key: 'whoCanMessageMe',
+        label: 'Who can message me',
+        description: 'Who can send you new chat requests',
+        options: [
+          { value: 'everyone', label: 'Everyone' },
+          { value: 'contacts', label: 'Contacts only' },
+        ],
+      },
+    ],
   },
 
   blockedUsers: {

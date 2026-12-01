@@ -6,7 +6,7 @@ import Logo from '../components/Logo';
 import { FRIENDLY_MESSAGES, getFriendlyLoginError } from '../utils/errorMessages';
 
 const WAKEUP_MAX_WAIT_MS = 60000;
-const WAKEUP_RETRY_DELAY_MS = 2500;
+const WAKEUP_RETRY_DELAY_MS = 3000;
 const HEALTH_REQUEST_TIMEOUT_MS = 10000;
 
 /**
@@ -56,12 +56,14 @@ const Login = () => {
     let cancelled = false;
     let retryTimer = null;
     let activeController = null;
+    let inFlight = false;
     const startedAt = Date.now();
 
     setWakeStatus('waking');
     setWakeError('');
 
     const scheduleNextRetry = () => {
+      if (retryTimer) clearTimeout(retryTimer);
       const remaining = WAKEUP_MAX_WAIT_MS - (Date.now() - startedAt);
       if (remaining <= 0) {
         if (!cancelled && mountedRef.current) {
@@ -75,7 +77,7 @@ const Login = () => {
     };
 
     const pingServerHealth = async () => {
-      if (cancelled || !mountedRef.current) return;
+      if (cancelled || !mountedRef.current || inFlight) return;
 
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         setWakeStatus('failed');
@@ -90,6 +92,7 @@ const Login = () => {
         return;
       }
 
+      inFlight = true;
       const controller = new AbortController();
       activeController = controller;
       const requestTimeout = setTimeout(
@@ -103,7 +106,6 @@ const Login = () => {
           cache: 'no-store',
           signal: controller.signal,
         });
-        clearTimeout(requestTimeout);
 
         const contentType = response.headers.get('content-type') || '';
         if (response.ok && contentType.includes('application/json')) {
@@ -116,8 +118,14 @@ const Login = () => {
             return;
           }
         }
-      } catch (err) {
+      } catch {
+        // Retry until 60s timeout is reached
+      } finally {
         clearTimeout(requestTimeout);
+        inFlight = false;
+        if (activeController === controller) {
+          activeController = null;
+        }
       }
 
       if (!cancelled && mountedRef.current) {
@@ -213,7 +221,12 @@ const Login = () => {
         {!isInAppBrowser && wakeStatus === 'waking' && !activeErrorMessage && (
           <div className="auth-status-banner" role="status" aria-live="polite">
             <span className="auth-spinner" aria-hidden="true" />
-            <span>{FRIENDLY_MESSAGES.SERVER_WAKING}</span>
+            <div className="auth-status-copy">
+              <div>{FRIENDLY_MESSAGES.SERVER_WAKING}</div>
+              <div className="auth-status-hint">
+                This can take up to a minute on the first visit
+              </div>
+            </div>
           </div>
         )}
 

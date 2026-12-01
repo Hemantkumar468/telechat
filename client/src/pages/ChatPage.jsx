@@ -379,6 +379,29 @@ const ChatPage = () => {
       }
     };
 
+    const handlePrivacyUpdated = async ({ userId: updatedUserId } = {}) => {
+      try {
+        const data = await apiFetch('/api/contacts');
+        const nextContacts = data.contacts || [];
+        setContacts(nextContacts);
+
+        const currentSelectedId = selectedUserIdRef.current;
+        if (currentSelectedId && (!updatedUserId || updatedUserId === currentSelectedId)) {
+          const updatedPartner = nextContacts.find((c) => c._id === currentSelectedId);
+          if (updatedPartner) {
+            setSelectedUser(updatedPartner);
+          }
+        }
+      } catch {
+        // Ignore transient refresh failure
+      }
+
+      fetchRequests();
+      if (activeTabRef.current === 'search') {
+        fetchSearchUsers(searchQueryRef.current);
+      }
+    };
+
     socket.on('typing:start', handleTypingStart);
     socket.on('typing:stop', handleTypingStop);
     socket.on('user:offline', handleUserOffline);
@@ -390,6 +413,7 @@ const ChatPage = () => {
     socket.on('user:blocked', handleUserBlocked);
     socket.on('user:unblocked', handleUserUnblocked);
     socket.on('settings:updated', handleSettingsUpdated);
+    socket.on('privacy:updated', handlePrivacyUpdated);
 
     return () => {
       socket.off('typing:start', handleTypingStart);
@@ -403,6 +427,7 @@ const ChatPage = () => {
       socket.off('user:blocked', handleUserBlocked);
       socket.off('user:unblocked', handleUserUnblocked);
       socket.off('settings:updated', handleSettingsUpdated);
+      socket.off('privacy:updated', handlePrivacyUpdated);
 
       Object.values(typingTimersRef.current).forEach(clearTimeout);
       typingTimersRef.current = {};
@@ -413,6 +438,7 @@ const ChatPage = () => {
     updateUser,
     patchSearchUserState,
     removeUserRelationships,
+    fetchRequests,
     fetchSearchUsers,
   ]);
 
