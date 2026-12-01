@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
-// Use Netlify's built-in deploy URL (process.env.URL) when available so Open Graph image URLs
+// Use the configured site URL when available so Open Graph image URLs
 // are absolute for WhatsApp, Telegram, and X link previews.
 const absoluteOgImagePlugin = () => ({
   name: 'telechat-absolute-og-image',

@@ -2,10 +2,10 @@ import axios from 'axios';
 import { FRIENDLY_MESSAGES, getFriendlyErrorMessage } from './errorMessages';
 
 // All HTTP requests (/api/*, /auth/*, /health) use relative same-origin paths so they go through
-// Netlify _redirects in production and Vite's dev proxy locally, avoiding third-party cookie issues.
+// Vercel rewrites in production and Vite's dev proxy locally, avoiding third-party cookie issues.
 export const API_URL = '';
 
-// Socket.io connects directly to the backend because Netlify redirects do not proxy WebSockets.
+// Socket.io connects directly to the backend because Vercel rewrites do not proxy WebSockets.
 const rawSocketUrl =
   import.meta.env.VITE_SOCKET_URL ||
   import.meta.env.VITE_API_URL ||
@@ -13,7 +13,7 @@ const rawSocketUrl =
 
 if (!rawSocketUrl && import.meta.env.PROD) {
   console.error(
-    'VITE_SOCKET_URL is not set. Set it in your Netlify environment variables to enable live messaging.'
+    'VITE_SOCKET_URL is not set. Set it in your Vercel environment variables to enable live messaging.'
   );
 }
 

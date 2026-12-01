@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    { "source": "/api/:path*", "destination": "https://telechat-4geh.onrender.com/api/:path*" },
+    { "source": "/auth/:path*", "destination": "https://telechat-4geh.onrender.com/auth/:path*" },
+    { "source": "/health", "destination": "https://telechat-4geh.onrender.com/health" },
+    { "source": "/(.*)", "destination": "/index.html" }
+  ]
+}

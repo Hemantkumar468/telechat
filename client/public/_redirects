@@ -1,4 +1,0 @@
-/health   https://telechat-4geh.onrender.com/health       200
-/api/*    https://telechat-4geh.onrender.com/api/:splat   200
-/auth/*   https://telechat-4geh.onrender.com/auth/:splat  200
-/*        /index.html                                     200

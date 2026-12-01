@@ -186,7 +186,7 @@ const Login = () => {
 
   const handleGoogleLogin = () => {
     if (isInAppBrowser || wakeStatus !== 'ready') return;
-    // Relative same-origin path goes through Netlify _redirects in production (or Vite proxy in dev)
+    // Relative same-origin path goes through Vercel rewrites in production (or Vite proxy in dev)
     window.location.href = '/auth/google';
   };
 
