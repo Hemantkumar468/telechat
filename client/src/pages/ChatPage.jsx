@@ -1,22 +1,31 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
+import { useToast } from '../context/ToastContext';
 import { apiFetch } from '../utils/api';
+import { FRIENDLY_MESSAGES, getFriendlyErrorMessage } from '../utils/errorMessages';
 import Sidebar from '../components/Sidebar';
 import ChatWindow from '../components/ChatWindow';
+import FullPageError from '../components/FullPageError';
+import SettingsPanel from '../components/SettingsPanel';
 
 const sortContactsByName = (list) =>
   [...list].sort((a, b) => a.name.localeCompare(b.name));
 
 const ChatPage = () => {
-  const { user } = useAuth();
+  const { user, updateUser } = useAuth();
   const { socket } = useSocket();
+  const { showToast } = useToast();
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsButtonRef = useRef(null);
 
   const [activeTab, setActiveTab] = useState('chats');
 
   // Accepted contacts shown in the "Chats" sidebar tab
   const [contacts, setContacts] = useState([]);
   const [loadingContacts, setLoadingContacts] = useState(true);
+  const [initialLoadError, setInitialLoadError] = useState('');
 
   // User search state in the "Search" sidebar tab
   const [searchQuery, setSearchQuery] = useState('');
@@ -57,10 +66,13 @@ const ChatPage = () => {
 
   // 1. Load accepted contacts
   const fetchContacts = useCallback(async () => {
+    setInitialLoadError('');
     try {
       const data = await apiFetch('/api/contacts');
       setContacts(data.contacts || []);
     } catch (error) {
+      const msg = getFriendlyErrorMessage(error, FRIENDLY_MESSAGES.LOAD_CHATS_FAILED);
+      setInitialLoadError(msg);
       console.error('Failed to load contacts:', error.message);
     } finally {
       setLoadingContacts(false);
@@ -77,11 +89,12 @@ const ChatPage = () => {
       setIncomingRequests(incomingRes.requests || []);
       setOutgoingRequests(outgoingRes.requests || []);
     } catch (error) {
+      showToast(error, { type: 'error', fallback: 'Could not load requests. Please try again.' });
       console.error('Failed to load requests:', error.message);
     } finally {
       setLoadingRequests(false);
     }
-  }, []);
+  }, [showToast]);
 
   // 3. Search registered non-blocked users with connection state
   const fetchSearchUsers = useCallback(async (query = '') => {
@@ -92,11 +105,12 @@ const ChatPage = () => {
       const data = await apiFetch(path);
       setSearchResults(data.users || []);
     } catch (error) {
+      showToast(error, { type: 'error', fallback: 'Search did not work. Please try again.' });
       console.error('Failed to search users:', error.message);
     } finally {
       setLoadingSearch(false);
     }
-  }, []);
+  }, [showToast]);
 
   // Initial data load
   useEffect(() => {
@@ -275,7 +289,7 @@ const ChatPage = () => {
       const reason =
         byUserId === myId
           ? 'You blocked this user. Unblock them in Blocked Users to reconnect.'
-          : 'Messaging is unavailable because this user blocked you.';
+          : 'This user is not available.';
 
       removeUserRelationships(otherId, reason);
     };
@@ -295,6 +309,12 @@ const ChatPage = () => {
       }
     };
 
+    const handleSettingsUpdated = (payload) => {
+      if (payload?.user) {
+        updateUser(payload.user);
+      }
+    };
+
     socket.on('typing:start', handleTypingStart);
     socket.on('typing:stop', handleTypingStop);
     socket.on('user:offline', handleUserOffline);
@@ -305,6 +325,7 @@ const ChatPage = () => {
     socket.on('request:cancelled', handleRequestCancelled);
     socket.on('user:blocked', handleUserBlocked);
     socket.on('user:unblocked', handleUserUnblocked);
+    socket.on('settings:updated', handleSettingsUpdated);
 
     return () => {
       socket.off('typing:start', handleTypingStart);
@@ -317,6 +338,7 @@ const ChatPage = () => {
       socket.off('request:cancelled', handleRequestCancelled);
       socket.off('user:blocked', handleUserBlocked);
       socket.off('user:unblocked', handleUserUnblocked);
+      socket.off('settings:updated', handleSettingsUpdated);
 
       Object.values(typingTimersRef.current).forEach(clearTimeout);
       typingTimersRef.current = {};
@@ -324,6 +346,7 @@ const ChatPage = () => {
   }, [
     socket,
     user?._id,
+    updateUser,
     patchSearchUserState,
     removeUserRelationships,
     fetchSearchUsers,
@@ -368,7 +391,9 @@ const ChatPage = () => {
         patchSearchUserState(targetUserId, 'outgoing_pending', reqDoc._id);
       }
     } catch (error) {
-      setActionError(error.message || 'Could not send request');
+      const msg = getFriendlyErrorMessage(error, 'Could not send request. Please try again.');
+      setActionError(msg);
+      showToast(msg, { type: 'error' });
       fetchSearchUsers(searchQuery);
     } finally {
       setBusyActionId(null);
@@ -393,8 +418,11 @@ const ChatPage = () => {
         );
         patchSearchUserState(reqDoc.requester._id, 'accepted', reqDoc._id);
       }
+      showToast('Contact request accepted.', { type: 'success' });
     } catch (error) {
-      setActionError(error.message || 'Could not accept request');
+      const msg = getFriendlyErrorMessage(error, 'Could not accept request. Please try again.');
+      setActionError(msg);
+      showToast(msg, { type: 'error' });
     } finally {
       setBusyActionId(null);
     }
@@ -413,7 +441,9 @@ const ChatPage = () => {
         patchSearchUserState(requesterId, 'none', null);
       }
     } catch (error) {
-      setActionError(error.message || 'Could not reject request');
+      const msg = getFriendlyErrorMessage(error, 'Could not decline request. Please try again.');
+      setActionError(msg);
+      showToast(msg, { type: 'error' });
     } finally {
       setBusyActionId(null);
     }
@@ -429,7 +459,9 @@ const ChatPage = () => {
         patchSearchUserState(recipientId, 'none', null);
       }
     } catch (error) {
-      setActionError(error.message || 'Could not cancel request');
+      const msg = getFriendlyErrorMessage(error, 'Could not cancel request. Please try again.');
+      setActionError(msg);
+      showToast(msg, { type: 'error' });
     } finally {
       setBusyActionId(null);
     }
@@ -444,8 +476,11 @@ const ChatPage = () => {
         targetUserId,
         'You blocked this user. Unblock them in Blocked Users to reconnect.'
       );
+      showToast('User blocked.', { type: 'info' });
     } catch (error) {
-      setActionError(error.message || 'Could not block user');
+      const msg = getFriendlyErrorMessage(error, 'Could not block this person. Please try again.');
+      setActionError(msg);
+      showToast(msg, { type: 'error' });
     } finally {
       setBusyActionId(null);
     }
@@ -455,6 +490,30 @@ const ChatPage = () => {
     handleSelectUser(targetUser);
     setActiveTab('chats');
   };
+
+  const handleRetryInitialLoad = () => {
+    setLoadingContacts(true);
+    setLoadingRequests(true);
+    fetchContacts();
+    fetchRequests();
+  };
+
+  if (initialLoadError && !loadingContacts && contacts.length === 0) {
+    return (
+      <FullPageError
+        title="Could not load your chats"
+        message={initialLoadError}
+        actionLabel="Try again"
+        onAction={handleRetryInitialLoad}
+      />
+    );
+  }
+
+  const otherUnreadCount = Object.entries(unreadCounts).reduce(
+    (sum, [chatId, count]) =>
+      chatId !== selectedUser?._id ? sum + (Number(count) || 0) : sum,
+    0
+  );
 
   return (
     <div className={`chat-layout ${selectedUser ? 'has-selected' : ''}`}>
@@ -482,6 +541,14 @@ const ChatPage = () => {
         onMessageUser={handleMessageFromSearch}
         typingUsers={typingUsers}
         unreadCounts={unreadCounts}
+        onOpenSettings={() => setSettingsOpen(true)}
+        settingsButtonRef={settingsButtonRef}
+      />
+
+      <SettingsPanel
+        isOpen={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        returnFocusRef={settingsButtonRef}
       />
 
       <ChatWindow
@@ -490,6 +557,7 @@ const ChatPage = () => {
         isPartnerTyping={Boolean(selectedUser && typingUsers[selectedUser._id])}
         blockedHint={selectedUser ? blockedChatReasons[selectedUser._id] || '' : ''}
         onBlockUser={handleBlockUser}
+        otherUnreadCount={otherUnreadCount}
       />
     </div>
   );

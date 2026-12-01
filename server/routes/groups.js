@@ -18,33 +18,36 @@ const {
   formatUserForViewer,
   getAcceptedContactIdSet,
 } = require('../utils/privacy');
+const { hydrateAvatarUrls, hydrateMessagesList } = require('../utils/s3Media');
+const { AppError, ERROR_CODES, defaultCodeForStatus } = require('../utils/AppError');
 
 const router = express.Router();
 
 const asyncHandler = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 
-const createHttpError = (statusCode, message) => {
-  const error = new Error(message);
-  error.statusCode = statusCode;
-  return error;
-};
+const createHttpError = (statusCode, message, code) =>
+  new AppError(message, statusCode, code || defaultCodeForStatus(statusCode));
 
 const assertValidObjectId = (id, label = 'ID') => {
   if (!mongoose.Types.ObjectId.isValid(id)) {
-    throw createHttpError(400, `Invalid ${label}`);
+    throw createHttpError(
+      400,
+      `The ${label} looks wrong. Please try again.`,
+      ERROR_CODES.VALIDATION_ERROR
+    );
   }
 };
 
 const validateGroupAvatar = (avatar) => {
   if (avatar === undefined) return undefined;
   if (typeof avatar !== 'string') {
-    throw createHttpError(400, 'Group avatar must be a URL string');
+    throw createHttpError(400, 'Please enter a valid photo link.', ERROR_CODES.VALIDATION_ERROR);
   }
   const trimmed = avatar.trim();
   if (!trimmed) return '';
   if (trimmed.length > 500 || !/^https?:\/\//i.test(trimmed)) {
-    throw createHttpError(400, 'Group avatar must be a valid http(s) URL');
+    throw createHttpError(400, 'Please enter a valid web link starting with http or https.', ERROR_CODES.VALIDATION_ERROR);
   }
   return trimmed;
 };
@@ -58,31 +61,37 @@ router.post(
     const { name, description = '', avatar = '', memberIds = [] } = req.body || {};
 
     if (typeof name !== 'string' || !name.trim()) {
-      throw createHttpError(400, 'Group name is required');
+      throw createHttpError(400, 'Please enter a group name.', ERROR_CODES.VALIDATION_ERROR);
     }
     const trimmedName = name.trim();
     if (trimmedName.length > Group.MAX_GROUP_NAME_LENGTH) {
       throw createHttpError(
         400,
-        `Group name must be ${Group.MAX_GROUP_NAME_LENGTH} characters or less`
+        `Group name cannot be longer than ${Group.MAX_GROUP_NAME_LENGTH} characters.`,
+        ERROR_CODES.VALIDATION_ERROR
       );
     }
 
     if (typeof description !== 'string') {
-      throw createHttpError(400, 'Group description must be a string');
+      throw createHttpError(400, 'Please enter a valid description.', ERROR_CODES.VALIDATION_ERROR);
     }
     const trimmedDescription = description.trim();
     if (trimmedDescription.length > Group.MAX_GROUP_DESCRIPTION_LENGTH) {
       throw createHttpError(
         400,
-        `Group description must be ${Group.MAX_GROUP_DESCRIPTION_LENGTH} characters or less`
+        `Group description cannot be longer than ${Group.MAX_GROUP_DESCRIPTION_LENGTH} characters.`,
+        ERROR_CODES.VALIDATION_ERROR
       );
     }
 
     const validatedAvatar = validateGroupAvatar(avatar) ?? '';
 
     if (!Array.isArray(memberIds)) {
-      throw createHttpError(400, 'memberIds must be an array of user IDs');
+      throw createHttpError(
+        400,
+        'Please pick the contacts you want to add.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
 
     const validMemberIds = await resolveValidNewMembers(myId, memberIds, new Set(), myId);
@@ -90,7 +99,8 @@ router.post(
     if (1 + validMemberIds.length > Group.MAX_GROUP_MEMBERS) {
       throw createHttpError(
         400,
-        `Group cannot exceed ${Group.MAX_GROUP_MEMBERS} members`
+        `A group can have at most ${Group.MAX_GROUP_MEMBERS} members.`,
+        ERROR_CODES.VALIDATION_ERROR
       );
     }
 
@@ -129,6 +139,7 @@ router.post(
     );
 
     const populatedGroup = await populateGroupById(group._id);
+    await hydrateAvatarUrls(populatedGroup);
     const groupWithMeta = { ...populatedGroup, lastMessage };
 
     if (io) {
@@ -148,8 +159,8 @@ router.get(
   '/',
   asyncHandler(async (req, res) => {
     const groups = await Group.find({ 'members.user': req.user._id })
-      .populate('members.user', 'name username bio email avatar lastSeen settings createdAt')
-      .populate('createdBy', 'name username bio email avatar lastSeen settings')
+      .populate('members.user', 'name username bio email avatar avatarKey lastSeen settings createdAt')
+      .populate('createdBy', 'name username bio email avatar avatarKey lastSeen settings')
       .lean();
 
     if (groups.length === 0) {
@@ -167,7 +178,7 @@ router.get(
     const lastDocs = lastMessagesAgg.map((item) => item.lastMessage);
     await User.populate(lastDocs, {
       path: 'sender',
-      select: 'name username bio email avatar lastSeen settings',
+      select: 'name username bio email avatar avatarKey lastSeen settings',
     });
 
     const lastMessageByGroupId = new Map();
@@ -232,13 +243,18 @@ router.patch(
 
     if (name !== undefined) {
       if (typeof name !== 'string' || !name.trim()) {
-        throw createHttpError(400, 'Group name cannot be empty');
+        throw createHttpError(
+          400,
+          'Group name cannot be empty.',
+          ERROR_CODES.VALIDATION_ERROR
+        );
       }
       const trimmedName = name.trim();
       if (trimmedName.length > Group.MAX_GROUP_NAME_LENGTH) {
         throw createHttpError(
           400,
-          `Group name must be ${Group.MAX_GROUP_NAME_LENGTH} characters or less`
+          `Group name cannot be longer than ${Group.MAX_GROUP_NAME_LENGTH} characters.`,
+          ERROR_CODES.VALIDATION_ERROR
         );
       }
       group.name = trimmedName;
@@ -247,13 +263,18 @@ router.patch(
 
     if (description !== undefined) {
       if (typeof description !== 'string') {
-        throw createHttpError(400, 'Group description must be a string');
+        throw createHttpError(
+          400,
+          'Please enter a valid description.',
+          ERROR_CODES.VALIDATION_ERROR
+        );
       }
       const trimmedDesc = description.trim();
       if (trimmedDesc.length > Group.MAX_GROUP_DESCRIPTION_LENGTH) {
         throw createHttpError(
           400,
-          `Group description must be ${Group.MAX_GROUP_DESCRIPTION_LENGTH} characters or less`
+          `Group description cannot be longer than ${Group.MAX_GROUP_DESCRIPTION_LENGTH} characters.`,
+          ERROR_CODES.VALIDATION_ERROR
         );
       }
       group.description = trimmedDesc;
@@ -266,7 +287,11 @@ router.patch(
     }
 
     if (!hasUpdates) {
-      throw createHttpError(400, 'Provide name, description, or avatar to update');
+      throw createHttpError(
+        400,
+        'Please change a name, description, or photo before saving.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
 
     await group.save();
@@ -313,7 +338,11 @@ router.post(
       : null;
 
     if (!rawMemberIds) {
-      throw createHttpError(400, 'memberIds array is required');
+      throw createHttpError(
+        400,
+        'Please select at least one contact to add.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
 
     const existingMemberSet = new Set(
@@ -328,13 +357,18 @@ router.post(
     );
 
     if (newIds.length === 0) {
-      throw createHttpError(400, 'Selected user(s) are already members of this group');
+      throw createHttpError(
+        400,
+        'These contacts are already in the group.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
 
     if (group.members.length + newIds.length > Group.MAX_GROUP_MEMBERS) {
       throw createHttpError(
         400,
-        `Cannot exceed ${Group.MAX_GROUP_MEMBERS} group members`
+        `A group can have at most ${Group.MAX_GROUP_MEMBERS} members.`,
+        ERROR_CODES.VALIDATION_ERROR
       );
     }
 
@@ -353,7 +387,7 @@ router.post(
     }
 
     const addedUsers = await User.find({ _id: { $in: newIds } })
-      .select('name email avatar')
+      .select('name email avatar avatarKey')
       .lean();
     const addedNames = addedUsers.map((u) => u.name).join(', ');
 
@@ -365,6 +399,7 @@ router.post(
     );
 
     const populatedGroup = await populateGroupById(group._id);
+    await Promise.all([hydrateAvatarUrls(addedUsers), hydrateAvatarUrls(populatedGroup)]);
 
     if (io) {
       io.to(roomName).emit('group:member:added', {
@@ -395,12 +430,16 @@ router.delete(
     const { group } = await assertGroupAdmin(id, req.user._id);
 
     if (userId === myId) {
-      throw createHttpError(400, 'Use POST /api/groups/:id/leave to leave the group');
+      throw createHttpError(
+        400,
+        'Use the Leave Group button to exit this group.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
 
     const targetEntry = getMemberEntry(group, userId);
     if (!targetEntry) {
-      throw createHttpError(404, 'User is not a member of this group');
+      throw createHttpError(404, 'This person is not in the group.', ERROR_CODES.USER_NOT_FOUND);
     }
 
     group.members = group.members.filter((m) => m.user.toString() !== userId);
@@ -542,7 +581,7 @@ router.patch(
 
     const targetEntry = getMemberEntry(group, userId);
     if (!targetEntry) {
-      throw createHttpError(404, 'User is not a member of this group');
+      throw createHttpError(404, 'This person is not in the group.', ERROR_CODES.USER_NOT_FOUND);
     }
 
     let nextRole;
@@ -562,7 +601,11 @@ router.patch(
     if (nextRole === 'member' && targetEntry.role === 'admin') {
       const adminCount = group.members.filter((m) => m.role === 'admin').length;
       if (adminCount <= 1) {
-        throw createHttpError(400, 'Cannot remove the last admin from the group');
+        throw createHttpError(
+          400,
+          'Every group must keep at least one admin.',
+          ERROR_CODES.VALIDATION_ERROR
+        );
       }
     }
 
@@ -618,7 +661,7 @@ router.get(
         .sort({ createdAt: -1, _id: -1 })
         .skip(skip)
         .limit(limit)
-        .populate('sender', 'name username bio email avatar lastSeen settings')
+        .populate('sender', 'name username bio email avatar avatarKey lastSeen settings')
         .lean(),
       getAcceptedContactIdSet(req.user._id),
       getBlockedUserIdsFor(req.user._id),
@@ -641,12 +684,14 @@ router.get(
       };
     });
 
+    const hydratedMessages = await hydrateMessagesList(sanitizedMessages);
+
     const totalPages = Math.ceil(totalMessages / limit) || 1;
     const hasMore = skip + messagesDesc.length < totalMessages;
 
     res.status(200).json({
       success: true,
-      messages: sanitizedMessages,
+      messages: hydratedMessages,
       pagination: {
         page,
         limit,

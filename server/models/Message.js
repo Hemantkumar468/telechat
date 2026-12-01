@@ -2,11 +2,11 @@ const mongoose = require('mongoose');
 
 const fileMetadataSchema = new mongoose.Schema(
   {
-    url: { type: String, default: '' },
-    publicId: { type: String, default: '' },
+    key: { type: String, default: '' },
     name: { type: String, default: '' },
     size: { type: Number, default: 0 },
     mimeType: { type: String, default: '' },
+    duration: { type: Number, default: 0 },
   },
   { _id: false }
 );
@@ -54,7 +54,7 @@ const messageSchema = new mongoose.Schema({
   },
   type: {
     type: String,
-    enum: ['text', 'image', 'video', 'document', 'system'],
+    enum: ['text', 'image', 'video', 'document', 'audio', 'system'],
     default: 'text',
   },
   text: {
@@ -66,6 +66,12 @@ const messageSchema = new mongoose.Schema({
   file: {
     type: fileMetadataSchema,
     default: undefined,
+  },
+  duration: {
+    type: Number,
+    default: 0,
+    min: 0,
+    max: 300,
   },
   seen: {
     type: Boolean,
@@ -83,8 +89,8 @@ messageSchema.pre('validate', function validateMessageContent(next) {
     if (!this.text || !this.text.trim()) {
       return next(new Error(`Message text is required for ${this.type} messages`));
     }
-  } else if (!this.file || !this.file.url || !this.file.publicId) {
-    return next(new Error('File metadata (url, publicId) is required for media messages'));
+  } else if (!this.file || !this.file.key) {
+    return next(new Error('File metadata (key) is required for media messages'));
   }
   return next();
 });

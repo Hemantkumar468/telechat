@@ -1,66 +1,90 @@
+const { AppError, ERROR_CODES, defaultCodeForStatus } = require('../utils/AppError');
+
 /**
- * Handles requests to undefined routes and forwards a 404 error
- * to the central errorHandler middleware.
+ * Handles requests to undefined API routes and forwards a friendly 404 AppError.
  */
 const notFound = (req, res, next) => {
-  const error = new Error(`Route not found: ${req.method} ${req.originalUrl}`);
-  error.statusCode = 404;
-  next(error);
+  next(
+    new AppError(
+      'We could not find what you are looking for.',
+      404,
+      ERROR_CODES.NOT_FOUND
+    )
+  );
 };
 
 /**
  * Central Express error-handling middleware.
- * Normalizes Mongoose, JWT, and custom application errors into clean JSON responses.
+ * Always returns { success: false, code, message } and never exposes
+ * stack traces, MongoDB internals, file paths, or secrets to the client.
  */
 const errorHandler = (err, req, res, next) => {
-  let statusCode = err.statusCode || 500;
-  let message = err.message || 'Internal Server Error';
+  // Log real error safely on the server only (never log cookies, bodies, or secrets)
+  console.error('[Server Error]', {
+    method: req.method,
+    path: req.originalUrl,
+    name: err?.name,
+    code: err?.code,
+    statusCode: err?.statusCode,
+    message: err?.message,
+  });
 
-  // Mongoose invalid ObjectId (e.g., /api/messages/invalid-id)
-  if (err.name === 'CastError') {
+  let statusCode = 500;
+  let code = ERROR_CODES.SERVER_ERROR;
+  let message = 'Something went wrong on our side. Please try again in a moment.';
+
+  if (err instanceof AppError || err?.isOperational) {
+    statusCode = err.statusCode || 400;
+    code = err.code || defaultCodeForStatus(statusCode);
+    message = err.message;
+  } else if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
     statusCode = 400;
-    message = `Invalid ${err.path}: ${err.value}`;
-  }
-
-  // Mongoose schema validation error
-  if (err.name === 'ValidationError') {
+    code = ERROR_CODES.VALIDATION_ERROR;
+    message = 'Something in your request looked broken. Please try again.';
+  } else if (err?.name === 'CastError') {
     statusCode = 400;
-    message = Object.values(err.errors)
-      .map((val) => val.message)
-      .join(', ');
-  }
-
-  // Mongoose duplicate unique key error (e.g., duplicate email or googleId)
-  if (err.code === 11000) {
+    code = ERROR_CODES.VALIDATION_ERROR;
+    message = 'That request looks invalid. Please refresh and try again.';
+  } else if (err?.name === 'ValidationError') {
+    statusCode = 400;
+    code = ERROR_CODES.VALIDATION_ERROR;
+    message = 'Please check what you entered and try again.';
+  } else if (err?.code === 11000) {
     statusCode = 409;
-    const duplicateField = Object.keys(err.keyValue || {})[0] || 'field';
-    message = `Duplicate value for ${duplicateField}`;
-  }
-
-  // JWT verification or expiration errors
-  if (err.name === 'JsonWebTokenError' || err.name === 'TokenExpiredError') {
+    const isUsernameDup =
+      (err.keyValue && Object.prototype.hasOwnProperty.call(err.keyValue, 'username')) ||
+      (err.keyPattern && Object.prototype.hasOwnProperty.call(err.keyPattern, 'username'));
+    if (isUsernameDup) {
+      code = ERROR_CODES.USERNAME_TAKEN;
+      message = 'That username is already taken. Please choose another one.';
+    } else {
+      code = ERROR_CODES.CONFLICT;
+      message = 'This item already exists.';
+    }
+  } else if (err?.name === 'JsonWebTokenError' || err?.name === 'TokenExpiredError') {
     statusCode = 401;
-    message = 'Not authorized, invalid or expired token';
-  }
-
-  // Multer file upload limit / form parsing errors
-  if (err.name === 'MulterError') {
-    statusCode = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
-    message =
-      err.code === 'LIMIT_FILE_SIZE'
-        ? 'File exceeds the maximum allowed upload size (50 MB)'
-        : err.message;
-  }
-
-  if (statusCode >= 500) {
-    console.error(`[Server Error] ${req.method} ${req.originalUrl}:`, err);
+    code = ERROR_CODES.AUTH_REQUIRED;
+    message = 'Your session has ended. Please sign in again.';
+  } else if (err?.name === 'MulterError') {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      statusCode = 413;
+      code = ERROR_CODES.FILE_TOO_LARGE;
+      message = 'This file is too large. Please pick a smaller file.';
+    } else {
+      statusCode = 400;
+      code = ERROR_CODES.VALIDATION_ERROR;
+      message = 'Could not read that file. Please try choosing it again.';
+    }
+  } else if (typeof err?.statusCode === 'number' && err.statusCode < 500) {
+    statusCode = err.statusCode;
+    code = err.code || defaultCodeForStatus(statusCode);
+    message = 'Please check your request and try again.';
   }
 
   res.status(statusCode).json({
     success: false,
+    code,
     message,
-    // Only expose stack traces during local development
-    ...(process.env.NODE_ENV !== 'production' && { stack: err.stack }),
   });
 };
 

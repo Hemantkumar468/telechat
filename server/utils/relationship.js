@@ -1,5 +1,6 @@
 const Connection = require('../models/Connection');
 const Block = require('../models/Block');
+const { AppError, ERROR_CODES } = require('./AppError');
 
 /**
  * Checks whether either user has blocked the other.
@@ -43,15 +44,15 @@ const assertCanChat = async (userIdA, userIdB) => {
   ]);
 
   if (block) {
-    const error = new Error('Messaging is unavailable because a block exists');
-    error.statusCode = 403;
-    throw error;
+    throw new AppError('This user is not available.', 403, ERROR_CODES.NOT_ALLOWED);
   }
 
   if (!connection || connection.status !== 'accepted') {
-    const error = new Error('You can only message accepted contacts');
-    error.statusCode = 403;
-    throw error;
+    throw new AppError(
+      'You can only message people in your contacts.',
+      403,
+      ERROR_CODES.NOT_ALLOWED
+    );
   }
 
   return connection;
@@ -68,6 +69,7 @@ const canUsersChat = async (userIdA, userIdB) => {
     return {
       allowed: false,
       statusCode: error.statusCode || 403,
+      code: error.code || ERROR_CODES.NOT_ALLOWED,
       message: error.message,
     };
   }

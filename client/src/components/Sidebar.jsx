@@ -1,8 +1,9 @@
 import React from 'react';
-import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
 import Avatar from './Avatar';
+import { FRIENDLY_MESSAGES } from '../utils/errorMessages';
+import { SETTINGS_COPY } from '../utils/settingsCopy';
 
 const Sidebar = ({
   activeTab,
@@ -28,15 +29,11 @@ const Sidebar = ({
   onMessageUser,
   typingUsers,
   unreadCounts,
+  onOpenSettings,
+  settingsButtonRef,
 }) => {
-  const { user, logout } = useAuth();
+  const { user } = useAuth();
   const { isConnected, onlineUserIds } = useSocket();
-  const navigate = useNavigate();
-
-  const handleLogout = async () => {
-    await logout();
-    navigate('/login', { replace: true });
-  };
 
   const renderSearchActionButton = (targetUser) => {
     const isBusy =
@@ -89,61 +86,38 @@ const Sidebar = ({
     <aside className="sidebar">
       {/* Logged-in user header */}
       <div className="sidebar-header">
-        <div
-          className="sidebar-me"
-          onClick={() => navigate('/profile')}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => e.key === 'Enter' && navigate('/profile')}
-          title="Open profile"
-        >
+        <div className="sidebar-me">
           <Avatar user={user} size={40} isOnline={isConnected} />
           <div className="sidebar-me-info">
             <div className="sidebar-me-name">{user?.name}</div>
             <div className={`socket-pill ${isConnected ? '' : 'offline'}`}>
-              {isConnected ? 'Connected' : 'Reconnecting...'}
+              {isConnected ? 'Connected' : FRIENDLY_MESSAGES.SOCKET_RECONNECTING}
             </div>
           </div>
         </div>
 
         <div className="sidebar-header-actions">
           <button
+            ref={settingsButtonRef}
             type="button"
-            className="icon-btn"
-            onClick={() => navigate('/blocked')}
-            title="Blocked users"
-            aria-label="Blocked users"
+            className="settings-gear-btn"
+            onClick={onOpenSettings}
+            title={SETTINGS_COPY.gearLabel}
+            aria-label={SETTINGS_COPY.gearLabel}
           >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <circle cx="12" cy="12" r="9" />
-              <line x1="5.6" y1="5.6" x2="18.4" y2="18.4" />
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={() => navigate('/profile')}
-            title="Profile"
-            aria-label="Profile"
-          >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
-              <circle cx="12" cy="7" r="4" />
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={handleLogout}
-            title="Logout"
-            aria-label="Logout"
-          >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-              <polyline points="16 17 21 12 16 7" />
-              <line x1="21" y1="12" x2="9" y2="12" />
+            <svg
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
             </svg>
           </button>
         </div>
@@ -183,7 +157,7 @@ const Sidebar = ({
 
       {actionError && (
         <div className="sidebar-error" role="alert">
-          <span>{actionError}</span>
+          <span className="sidebar-error-text">{actionError}</span>
           <button
             type="button"
             className="sidebar-error-close"

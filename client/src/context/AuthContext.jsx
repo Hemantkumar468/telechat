@@ -13,7 +13,7 @@ export const AuthProvider = ({ children }) => {
 
   const fetchCurrentUser = useCallback(async () => {
     try {
-      const data = await apiFetch('/api/me');
+      const data = await apiFetch('/api/me', { skipAuthRedirect: true });
       setUser(data.user || null);
     } catch (error) {
       // 401 simply means the user is not logged in yet
@@ -27,6 +27,10 @@ export const AuthProvider = ({ children }) => {
     fetchCurrentUser();
   }, [fetchCurrentUser]);
 
+  const updateUser = useCallback((nextUser) => {
+    setUser(nextUser || null);
+  }, []);
+
   const logout = useCallback(async () => {
     try {
       await apiFetch('/auth/logout', { method: 'POST' });
@@ -38,7 +42,9 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   return (
-    <AuthContext.Provider value={{ user, loading, logout, refreshUser: fetchCurrentUser }}>
+    <AuthContext.Provider
+      value={{ user, loading, logout, refreshUser: fetchCurrentUser, updateUser }}
+    >
       {children}
     </AuthContext.Provider>
   );

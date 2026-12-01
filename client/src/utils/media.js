@@ -1,6 +1,9 @@
-import { API_URL } from './api';
+import { API_URL, apiFetch, handleSessionEnded } from './api';
+import { FRIENDLY_MESSAGES, getFriendlyErrorMessage } from './errorMessages';
 
 const MB = 1024 * 1024;
+
+export const MAX_VOICE_SECONDS = 300; // 5 minutes
 
 export const CLIENT_MEDIA_RULES = {
   image: {
@@ -14,6 +17,12 @@ export const CLIENT_MEDIA_RULES = {
     mimeTypes: ['video/mp4', 'video/webm'],
     extensions: ['.mp4', '.webm'],
     label: 'video (MP4, WEBM, max 50 MB)',
+  },
+  audio: {
+    maxBytes: 15 * MB,
+    mimeTypes: ['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/x-m4a', 'audio/mpeg'],
+    extensions: ['.webm', '.ogg', '.mp4', '.m4a', '.mp3'],
+    label: 'audio (WEBM, OGG, MP4, MP3, max 15 MB)',
   },
   document: {
     maxBytes: 25 * MB,
@@ -35,6 +44,13 @@ export const formatFileSize = (bytes = 0) => {
   return `${(bytes / MB).toFixed(1)} MB`;
 };
 
+export const formatDuration = (totalSeconds = 0) => {
+  const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+};
+
 export const getDocExtensionBadge = (name = '', mimeType = '') => {
   const match = String(name).toLowerCase().match(/\.([a-z0-9]+)$/);
   if (match) return match[1].toUpperCase();
@@ -46,29 +62,80 @@ export const getDocExtensionBadge = (name = '', mimeType = '') => {
 };
 
 /**
+ * Picks the best supported MediaRecorder audio MIME type across Chrome, Firefox, and Safari.
+ */
+export const getSupportedAudioMimeType = () => {
+  if (typeof window === 'undefined' || typeof window.MediaRecorder === 'undefined') {
+    return '';
+  }
+  if (typeof window.MediaRecorder.isTypeSupported !== 'function') {
+    return '';
+  }
+
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/ogg;codecs=opus',
+    'audio/ogg',
+    'audio/mp4',
+  ];
+
+  for (const mime of candidates) {
+    if (window.MediaRecorder.isTypeSupported(mime)) {
+      return mime;
+    }
+  }
+  return '';
+};
+
+export const audioExtensionFromMime = (mimeType = '') => {
+  const normalized = String(mimeType).toLowerCase().split(';')[0].trim();
+  if (normalized === 'audio/mp4' || normalized === 'audio/x-m4a') return '.m4a';
+  if (normalized === 'audio/ogg') return '.ogg';
+  if (normalized === 'audio/mpeg') return '.mp3';
+  return '.webm';
+};
+
+export const getFriendlyMicError = (error) => {
+  const name = error?.name || '';
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return FRIENDLY_MESSAGES.MIC_PERMISSION_DENIED;
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return FRIENDLY_MESSAGES.MIC_NOT_FOUND;
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return FRIENDLY_MESSAGES.RECORDING_FAILED;
+  }
+  if (name === 'SecurityError') {
+    return FRIENDLY_MESSAGES.MIC_UNSUPPORTED;
+  }
+  return getFriendlyErrorMessage(error, FRIENDLY_MESSAGES.RECORDING_FAILED);
+};
+
+/**
  * Validates file type and size before image compression or upload.
  * Returns null if valid, or a user-friendly error message if invalid.
  */
 export const validateClientMediaSelection = (file, category) => {
   const rule = CLIENT_MEDIA_RULES[category];
-  if (!file || !rule) return 'Unsupported file selection.';
+  if (!file || !rule) return FRIENDLY_MESSAGES.FILE_TYPE_NOT_ALLOWED;
 
-  if (file.size <= 0) return 'Selected file is empty.';
+  if (file.size <= 0) return 'This file looks empty. Please pick another file.';
 
   const lowerName = (file.name || '').toLowerCase();
   const hasValidExt = rule.extensions.some((ext) => lowerName.endsWith(ext));
-  const mime = (file.type || '').toLowerCase();
+  const mime = (file.type || '').toLowerCase().split(';')[0].trim();
   const hasValidMime = mime ? rule.mimeTypes.includes(mime) : hasValidExt;
 
   if (!hasValidMime || !hasValidExt) {
-    return `Please select a valid ${rule.label}.`;
+    return `Please choose a supported ${rule.label}.`;
   }
 
-  // Allow larger raw images through to canvas compression (still cap raw reads at 25 MB)
   const preCheckMax = category === 'image' ? 25 * MB : rule.maxBytes;
   if (file.size > preCheckMax) {
     const maxMb = Math.round(preCheckMax / MB);
-    return `File is too large. Maximum size is ${maxMb} MB.`;
+    return `This file is too large. Please keep it under ${maxMb} MB.`;
   }
 
   return null;
@@ -110,7 +177,6 @@ export const compressImageFile = (file, maxDimension = 1920, quality = 0.82) =>
 
         ctx.drawImage(img, 0, 0, width, height);
 
-        // Preserve PNG transparency via webp when compressing PNGs; keep JPEG/WEBP directly
         const inputMime = (file.type || 'image/jpeg').toLowerCase();
         const outputMime = inputMime === 'image/png' ? 'image/webp' : inputMime;
 
@@ -158,21 +224,32 @@ export const compressImageFile = (file, maxDimension = 1920, quality = 0.82) =>
   });
 
 /**
- * Uploads a file to POST /api/upload with XHR so real-time upload progress
- * and mid-flight cancellation are supported while sending httpOnly cookies.
+ * Uploads a file (media or voice audio) to POST /api/upload with XHR so real-time
+ * upload progress and mid-flight cancellation are supported while sending httpOnly cookies.
  */
-export const uploadMediaWithProgress = ({ file, receiverId, onProgress }) => {
+export const uploadMediaWithProgress = ({
+  file,
+  receiverId,
+  groupId,
+  duration,
+  onProgress,
+}) => {
   const xhr = new XMLHttpRequest();
 
   const promise = new Promise((resolve, reject) => {
     const formData = new FormData();
     formData.append('file', file);
+    if (typeof duration === 'number' && duration > 0) {
+      formData.append('duration', String(Math.round(duration)));
+    }
 
-    xhr.open(
-      'POST',
-      `${API_URL}/api/upload?receiverId=${encodeURIComponent(receiverId)}`
-    );
+    const queryParam = groupId
+      ? `groupId=${encodeURIComponent(groupId)}`
+      : `receiverId=${encodeURIComponent(receiverId)}`;
+
+    xhr.open('POST', `${API_URL}/api/upload?${queryParam}`);
     xhr.withCredentials = true;
+    xhr.timeout = 120000; // 2 minute upload timeout
 
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && typeof onProgress === 'function') {
@@ -192,18 +269,37 @@ export const uploadMediaWithProgress = ({ file, receiverId, onProgress }) => {
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(data);
       } else {
-        const error = new Error(data.message || `Upload failed (${xhr.status})`);
+        if (xhr.status === 401) {
+          handleSessionEnded();
+        }
+        const message = getFriendlyErrorMessage(
+          { response: { status: xhr.status, data } },
+          FRIENDLY_MESSAGES.UPLOAD_FAILED
+        );
+        const error = new Error(message);
         error.status = xhr.status;
+        error.code = data.code;
         reject(error);
       }
     };
 
+    xhr.ontimeout = () => {
+      reject(new Error(FRIENDLY_MESSAGES.TIMEOUT));
+    };
+
     xhr.onerror = () => {
-      reject(new Error('Network error while uploading file'));
+      reject(
+        new Error(
+          getFriendlyErrorMessage(
+            { code: 'ERR_NETWORK' },
+            FRIENDLY_MESSAGES.UPLOAD_FAILED
+          )
+        )
+      );
     };
 
     xhr.onabort = () => {
-      const error = new Error('Upload cancelled');
+      const error = new Error(FRIENDLY_MESSAGES.UPLOAD_CANCELLED);
       error.aborted = true;
       reject(error);
     };
@@ -218,11 +314,57 @@ export const uploadMediaWithProgress = ({ file, receiverId, onProgress }) => {
 };
 
 /**
- * Downloads a remote file cleanly with its original filename.
+ * Requests a fresh 1-hour presigned GET URL for an existing message attachment.
  */
-export const downloadMediaFile = async (url, filename = 'download') => {
+export const refreshMessageFileUrl = async (messageId) => {
+  if (!messageId) return { unavailable: true, url: '', expiresAt: 0 };
+  const data = await apiFetch(`/api/messages/${messageId}/file-url`);
+  return {
+    unavailable: Boolean(data.unavailable || !data.url),
+    url: data.url || '',
+    expiresAt: data.expiresAt || 0,
+  };
+};
+
+/**
+ * Downloads a remote file cleanly with its original filename,
+ * automatically refreshing expired presigned S3 URLs when possible.
+ */
+export const downloadMediaFile = async (url, filename = 'download', options = {}) => {
+  const { messageId, expiresAt, onUrlRefreshed, onUnavailable } = options;
+  let targetUrl = url;
+
   try {
-    const res = await fetch(url);
+    if (
+      messageId &&
+      (!targetUrl || (expiresAt && Date.now() >= expiresAt - 30000))
+    ) {
+      const refreshed = await refreshMessageFileUrl(messageId);
+      if (refreshed.unavailable || !refreshed.url) {
+        if (typeof onUnavailable === 'function') onUnavailable(messageId);
+        return false;
+      }
+      targetUrl = refreshed.url;
+      if (typeof onUrlRefreshed === 'function') onUrlRefreshed(messageId, refreshed);
+    }
+
+    if (!targetUrl) {
+      if (typeof onUnavailable === 'function') onUnavailable(messageId);
+      return false;
+    }
+
+    let res = await fetch(targetUrl);
+    if (!res.ok && messageId) {
+      const refreshed = await refreshMessageFileUrl(messageId);
+      if (refreshed.unavailable || !refreshed.url) {
+        if (typeof onUnavailable === 'function') onUnavailable(messageId);
+        return false;
+      }
+      targetUrl = refreshed.url;
+      if (typeof onUrlRefreshed === 'function') onUrlRefreshed(messageId, refreshed);
+      res = await fetch(targetUrl);
+    }
+
     if (!res.ok) throw new Error('Download failed');
     const blob = await res.blob();
     const blobUrl = URL.createObjectURL(blob);
@@ -233,7 +375,13 @@ export const downloadMediaFile = async (url, filename = 'download') => {
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    return true;
   } catch (err) {
-    window.open(url, '_blank', 'noopener,noreferrer');
+    if (targetUrl) {
+      window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    } else if (typeof onUnavailable === 'function') {
+      onUnavailable(messageId);
+    }
+    return false;
   }
 };

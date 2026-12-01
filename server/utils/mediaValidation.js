@@ -1,6 +1,8 @@
 const path = require('path');
+const { AppError, ERROR_CODES } = require('./AppError');
 
 const MB = 1024 * 1024;
+const MAX_AUDIO_DURATION_SECONDS = 300; // 5 minutes
 
 // Single source of truth for allowed media categories, MIME types, extensions, and size limits
 const MEDIA_RULES = {
@@ -24,6 +26,20 @@ const MEDIA_RULES = {
     },
     allowedExtensions: new Set(['.mp4', '.webm']),
   },
+  audio: {
+    maxBytes: 15 * MB,
+    maxDurationSeconds: MAX_AUDIO_DURATION_SECONDS,
+    // Cloudinary stores and serves audio files under resource_type "video"
+    resourceType: 'video',
+    mimeTypes: {
+      'audio/webm': '.webm',
+      'audio/ogg': '.ogg',
+      'audio/mp4': '.m4a',
+      'audio/x-m4a': '.m4a',
+      'audio/mpeg': '.mp3',
+    },
+    allowedExtensions: new Set(['.webm', '.ogg', '.mp4', '.m4a', '.mp3']),
+  },
   document: {
     maxBytes: 25 * MB,
     resourceType: 'raw',
@@ -40,6 +56,124 @@ const MEDIA_RULES = {
 
 // Maximum upload ceiling passed to multer before per-type size enforcement
 const MAX_UPLOAD_BYTES = 50 * MB;
+
+/**
+ * Verifies real file container magic bytes so renamed/spoofed files are rejected.
+ */
+const verifyAudioMagicBytes = (buffer, normalizedMime) => {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) return false;
+
+  if (normalizedMime === 'audio/webm') {
+    // EBML header: 1A 45 DF A3
+    return (
+      buffer[0] === 0x1a &&
+      buffer[1] === 0x45 &&
+      buffer[2] === 0xdf &&
+      buffer[3] === 0xa3
+    );
+  }
+
+  if (normalizedMime === 'audio/ogg') {
+    // OggS header
+    return buffer.subarray(0, 4).toString('ascii') === 'OggS';
+  }
+
+  if (normalizedMime === 'audio/mp4' || normalizedMime === 'audio/x-m4a') {
+    // ISO BMFF box: bytes 4..7 == "ftyp"
+    return buffer.length >= 8 && buffer.subarray(4, 8).toString('ascii') === 'ftyp';
+  }
+
+  if (normalizedMime === 'audio/mpeg') {
+    // ID3 tag or MPEG frame sync (11 set bits)
+    const isId3 = buffer.subarray(0, 3).toString('ascii') === 'ID3';
+    const isFrameSync = buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0;
+    return isId3 || isFrameSync;
+  }
+
+  return false;
+};
+
+const verifyFileMagicBytes = (buffer, category, normalizedMime) => {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) return false;
+
+  if (category === 'audio') {
+    return verifyAudioMagicBytes(buffer, normalizedMime);
+  }
+
+  if (category === 'image') {
+    if (normalizedMime === 'image/jpeg' || normalizedMime === 'image/jpg') {
+      return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    }
+    if (normalizedMime === 'image/png') {
+      return (
+        buffer.length >= 8 &&
+        buffer[0] === 0x89 &&
+        buffer[1] === 0x50 &&
+        buffer[2] === 0x4e &&
+        buffer[3] === 0x47 &&
+        buffer[4] === 0x0d &&
+        buffer[5] === 0x0a &&
+        buffer[6] === 0x1a &&
+        buffer[7] === 0x0a
+      );
+    }
+    if (normalizedMime === 'image/webp') {
+      return (
+        buffer.length >= 12 &&
+        buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+      );
+    }
+    return false;
+  }
+
+  if (category === 'video') {
+    if (normalizedMime === 'video/mp4') {
+      return buffer.length >= 8 && buffer.subarray(4, 8).toString('ascii') === 'ftyp';
+    }
+    if (normalizedMime === 'video/webm') {
+      return (
+        buffer[0] === 0x1a &&
+        buffer[1] === 0x45 &&
+        buffer[2] === 0xdf &&
+        buffer[3] === 0xa3
+      );
+    }
+    return false;
+  }
+
+  if (category === 'document') {
+    if (normalizedMime === 'application/pdf') {
+      return buffer.subarray(0, 5).toString('ascii') === '%PDF-';
+    }
+    // ZIP, DOCX, XLSX share PKZIP magic headers (PK\x03\x04 / PK\x05\x06 / PK\x07\x08)
+    const isPkHeader =
+      buffer[0] === 0x50 &&
+      buffer[1] === 0x4b &&
+      ((buffer[2] === 0x03 && buffer[3] === 0x04) ||
+        (buffer[2] === 0x05 && buffer[3] === 0x06) ||
+        (buffer[2] === 0x07 && buffer[3] === 0x08));
+
+    if (!isPkHeader) return false;
+
+    if (
+      normalizedMime ===
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    ) {
+      // Reject clear spreadsheets disguised as docx while allowing minimal synthetic OOXML/zip fixtures
+      return !buffer.includes('xl/workbook') || buffer.includes('word/');
+    }
+    if (
+      normalizedMime ===
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    ) {
+      return !buffer.includes('word/document') || buffer.includes('xl/');
+    }
+    return true;
+  }
+
+  return false;
+};
 
 /**
  * Strips paths, null bytes, and unsafe characters from user-supplied filenames.
@@ -61,7 +195,7 @@ const sanitizeFilename = (rawName, fallbackExt = '') => {
 };
 
 /**
- * Finds which media category ("image" | "video" | "document") owns a MIME type.
+ * Finds which media category ("image" | "video" | "audio" | "document") owns a MIME type.
  */
 const detectCategoryByMime = (mimeType) => {
   const normalized = String(mimeType || '').toLowerCase().split(';')[0].trim();
@@ -79,98 +213,134 @@ const detectCategoryByMime = (mimeType) => {
 };
 
 /**
- * Validates a multer memory file against MIME whitelist, extension match, and size limit.
- * Throws an Error with statusCode = 400 on invalid input.
+ * Validates a multer memory file against MIME whitelist, magic bytes (for audio),
+ * extension match, and per-type size limits.
  */
 const validateUploadedFile = (multerFile) => {
   if (!multerFile || !multerFile.buffer) {
-    const err = new Error('No file provided');
-    err.statusCode = 400;
-    throw err;
+    throw new AppError('Please choose a file to upload.', 400, ERROR_CODES.VALIDATION_ERROR);
   }
 
   if (multerFile.size <= 0) {
-    const err = new Error('Uploaded file is empty');
-    err.statusCode = 400;
-    throw err;
+    throw new AppError(
+      'This file looks empty. Please choose another file.',
+      400,
+      ERROR_CODES.VALIDATION_ERROR
+    );
   }
 
   const detected = detectCategoryByMime(multerFile.mimetype);
   if (!detected) {
-    const err = new Error(
-      'Unsupported file type. Allowed: jpg, png, webp, mp4, webm, pdf, docx, xlsx, zip'
+    throw new AppError(
+      'This file type is not allowed. Please upload a photo, video, voice note, or document.',
+      400,
+      ERROR_CODES.FILE_TYPE_NOT_ALLOWED
     );
-    err.statusCode = 400;
-    throw err;
   }
 
   const { category, rule, normalizedMime, defaultExt } = detected;
   const originalExt = path.extname(String(multerFile.originalname || '')).toLowerCase();
 
   if (originalExt && !rule.allowedExtensions.has(originalExt)) {
-    const err = new Error(`File extension "${originalExt}" does not match ${category} type`);
-    err.statusCode = 400;
-    throw err;
+    throw new AppError(
+      'This file type does not match its extension. Please choose another file.',
+      400,
+      ERROR_CODES.FILE_TYPE_NOT_ALLOWED
+    );
+  }
+
+  if (!verifyFileMagicBytes(multerFile.buffer, category, normalizedMime)) {
+    throw new AppError(
+      category === 'audio'
+        ? 'This voice recording could not be read. Please record it again.'
+        : 'This file looks damaged or does not match its format. Please choose another file.',
+      400,
+      ERROR_CODES.FILE_TYPE_NOT_ALLOWED
+    );
   }
 
   if (multerFile.size > rule.maxBytes) {
     const maxMb = Math.round(rule.maxBytes / MB);
-    const err = new Error(`${category} files must be ${maxMb} MB or less`);
-    err.statusCode = 400;
-    throw err;
+    throw new AppError(
+      `This file is too large. Please keep ${category} files under ${maxMb} MB.`,
+      413,
+      ERROR_CODES.FILE_TOO_LARGE
+    );
   }
 
   const sanitizedName = sanitizeFilename(multerFile.originalname, defaultExt);
+  const ext = path.extname(sanitizedName) || defaultExt;
 
   return {
     category,
     resourceType: rule.resourceType,
     sanitizedName,
+    ext,
     mimeType: normalizedMime,
     size: multerFile.size,
   };
 };
 
+const CHAT_KEY_REGEX = /^telechat\/chat\/([a-f0-9]{24})\/([0-9a-f-]{36})\.[a-z0-9]+$/i;
+
 /**
- * Validates media metadata submitted over Socket.io "message:send".
- * Returns sanitized file object or throws a descriptive Error.
+ * Validates media metadata submitted over Socket.io "message:send" / "group:message:send".
+ * Rejects unowned or malformed S3 keys and never stores URLs in MongoDB.
  */
-const validateSocketMediaPayload = (type, file) => {
+const validateSocketMediaPayload = (type, file, senderId = null) => {
   const rule = MEDIA_RULES[type];
   if (!rule) {
-    throw new Error('Invalid media message type');
+    throw new AppError('This file type is not supported.', 400, ERROR_CODES.FILE_TYPE_NOT_ALLOWED);
   }
 
   if (!file || typeof file !== 'object') {
-    throw new Error('File metadata is required for media messages');
+    throw new AppError(
+      'File details are missing. Please upload the file again.',
+      400,
+      ERROR_CODES.VALIDATION_ERROR
+    );
   }
 
-  const { url, publicId, name, size, mimeType } = file;
-  const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
-  const expectedPrefix = cloudName
-    ? `https://res.cloudinary.com/${cloudName}/`
-    : 'https://res.cloudinary.com/';
+  const { key, name, size, mimeType } = file;
 
-  if (typeof url !== 'string' || !url.startsWith(expectedPrefix)) {
-    throw new Error('Invalid file URL');
+  if (typeof key !== 'string' || !CHAT_KEY_REGEX.test(key.trim())) {
+    throw new AppError(
+      'This file upload looks invalid. Please try uploading again.',
+      400,
+      ERROR_CODES.VALIDATION_ERROR
+    );
   }
 
-  if (typeof publicId !== 'string' || !publicId.trim() || publicId.length > 300) {
-    throw new Error('Invalid file publicId');
+  const normalizedKey = key.trim();
+  const keyMatch = CHAT_KEY_REGEX.exec(normalizedKey);
+  if (senderId && keyMatch && keyMatch[1] !== senderId.toString()) {
+    throw new AppError(
+      'You cannot send a file uploaded by another account.',
+      403,
+      ERROR_CODES.NOT_ALLOWED
+    );
   }
 
   const normalizedMime = String(mimeType || '').toLowerCase().split(';')[0].trim();
   if (!Object.prototype.hasOwnProperty.call(rule.mimeTypes, normalizedMime)) {
-    throw new Error(`Invalid MIME type for ${type}`);
+    throw new AppError(
+      'This file type is not allowed.',
+      400,
+      ERROR_CODES.FILE_TYPE_NOT_ALLOWED
+    );
   }
 
   if (typeof size !== 'number' || !Number.isFinite(size) || size <= 0 || size > rule.maxBytes) {
-    throw new Error('Invalid or oversized file metadata');
+    const maxMb = Math.round(rule.maxBytes / MB);
+    throw new AppError(
+      `This file is too large. Please keep ${type} files under ${maxMb} MB.`,
+      413,
+      ERROR_CODES.FILE_TOO_LARGE
+    );
   }
 
   return {
-    url: url.trim(),
-    publicId: publicId.trim(),
+    key: normalizedKey,
     name: sanitizeFilename(name, rule.mimeTypes[normalizedMime]),
     size,
     mimeType: normalizedMime,
@@ -179,33 +349,73 @@ const validateSocketMediaPayload = (type, file) => {
 
 /**
  * Shared validator for both 1-to-1 and group Socket.io message payloads.
- * Returns { type, text, file } or throws an Error with a user-friendly message.
+ * Returns { type, text, file, duration } or throws an AppError with a user-friendly message.
  */
-const validateOutgoingMessageContent = ({ type = 'text', text, file }) => {
-  if (!['text', 'image', 'video', 'document'].includes(type)) {
-    throw new Error('Invalid message type');
+const validateOutgoingMessageContent = (
+  { type = 'text', text, file, duration },
+  senderId = null
+) => {
+  if (!['text', 'image', 'video', 'document', 'audio'].includes(type)) {
+    throw new AppError('This message type is not supported.', 400, ERROR_CODES.VALIDATION_ERROR);
   }
 
   const trimmedText = typeof text === 'string' ? text.trim() : '';
 
   if (type === 'text') {
     if (!trimmedText || trimmedText.length > 4000) {
-      throw new Error('Message text must be between 1 and 4000 characters');
+      throw new AppError(
+        'Please write a message up to 4000 characters.',
+        400,
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
-    return { type, text: trimmedText, file: undefined };
+    return { type, text: trimmedText, file: undefined, duration: 0 };
   }
 
   if (trimmedText.length > 1000) {
-    throw new Error('Media caption must be 1000 characters or less');
+    throw new AppError(
+      'Captions can be up to 1000 characters.',
+      400,
+      ERROR_CODES.VALIDATION_ERROR
+    );
   }
 
-  const validatedFile = validateSocketMediaPayload(type, file);
-  return { type, text: trimmedText, file: validatedFile };
+  const validatedFile = validateSocketMediaPayload(type, file, senderId);
+
+  let validatedDuration = 0;
+  if (type === 'audio') {
+    const parsedDuration = Number(duration ?? file?.duration);
+    if (
+      !Number.isFinite(parsedDuration) ||
+      parsedDuration <= 0 ||
+      parsedDuration > MAX_AUDIO_DURATION_SECONDS
+    ) {
+      throw new AppError(
+        'Voice messages must be between 1 second and 5 minutes long.',
+        400,
+        ERROR_CODES.VALIDATION_ERROR
+      );
+    }
+    validatedDuration = Math.round(parsedDuration);
+  }
+
+  return {
+    type,
+    text: trimmedText,
+    file: {
+      ...validatedFile,
+      duration: validatedDuration,
+    },
+    duration: validatedDuration,
+  };
 };
 
 module.exports = {
   MEDIA_RULES,
   MAX_UPLOAD_BYTES,
+  MAX_AUDIO_DURATION_SECONDS,
+  verifyAudioMagicBytes,
+  verifyFileMagicBytes,
   sanitizeFilename,
   validateUploadedFile,
   validateSocketMediaPayload,

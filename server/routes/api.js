@@ -13,11 +13,19 @@ const {
   assertCanChat,
 } = require('../utils/relationship');
 const {
-  isCloudinaryConfigured,
-  uploadBufferToCloudinary,
-} = require('../config/cloudinary');
+  PRESIGNED_URL_TTL_SECONDS,
+  isS3Configured,
+  buildChatObjectKey,
+  uploadBufferToS3,
+  getPresignedGetUrl,
+} = require('../config/s3');
+const {
+  hydrateAvatarUrls,
+  hydrateMessagesList,
+} = require('../utils/s3Media');
 const {
   MAX_UPLOAD_BYTES,
+  MAX_AUDIO_DURATION_SECONDS,
   validateUploadedFile,
 } = require('../utils/mediaValidation');
 const { assertGroupMember } = require('../utils/groupHelpers');
@@ -25,6 +33,7 @@ const { formatUserForViewer } = require('../utils/privacy');
 const { syncUserPresence } = require('../socket/socketHandler');
 const groupRoutes = require('./groups');
 const settingsRoutes = require('./settings');
+const { AppError, ERROR_CODES, defaultCodeForStatus } = require('../utils/AppError');
 
 const router = express.Router();
 
@@ -32,15 +41,16 @@ const router = express.Router();
 const asyncHandler = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 
-const createHttpError = (statusCode, message) => {
-  const error = new Error(message);
-  error.statusCode = statusCode;
-  return error;
-};
+const createHttpError = (statusCode, message, code) =>
+  new AppError(message, statusCode, code || defaultCodeForStatus(statusCode));
 
 const assertValidObjectId = (id, label = 'ID') => {
   if (!mongoose.Types.ObjectId.isValid(id)) {
-    throw createHttpError(400, `Invalid ${label}`);
+    throw createHttpError(
+      400,
+      `The ${label} looks wrong. Please try again.`,
+      ERROR_CODES.VALIDATION_ERROR
+    );
   }
 };
 
@@ -55,10 +65,18 @@ const uploadSingleFile = multer({
 
 const assertUploadTargetAllowed = async (myId, { receiverId, groupId }) => {
   if (receiverId && groupId) {
-    throw createHttpError(400, 'Provide either receiverId or groupId, not both');
+    throw createHttpError(
+      400,
+      'Please choose either a person or a group, not both.',
+      ERROR_CODES.VALIDATION_ERROR
+    );
   }
   if (!receiverId && !groupId) {
-    throw createHttpError(400, 'receiverId or groupId is required');
+    throw createHttpError(
+      400,
+      'Please choose a chat before uploading a file.',
+      ERROR_CODES.VALIDATION_ERROR
+    );
   }
 
   if (groupId) {
@@ -67,14 +85,18 @@ const assertUploadTargetAllowed = async (myId, { receiverId, groupId }) => {
     return;
   }
 
-  assertValidObjectId(receiverId, 'receiver ID');
+  assertValidObjectId(receiverId, 'contact ID');
   if (receiverId.toString() === myId.toString()) {
-    throw createHttpError(400, 'Cannot upload a file to yourself');
+    throw createHttpError(
+      400,
+      'You cannot send files to yourself here.',
+      ERROR_CODES.VALIDATION_ERROR
+    );
   }
 
   const receiverExists = await User.exists({ _id: receiverId });
   if (!receiverExists) {
-    throw createHttpError(404, 'Recipient user not found');
+    throw createHttpError(404, 'This user could not be found.', ERROR_CODES.USER_NOT_FOUND);
   }
 
   await assertCanChat(myId, receiverId);
@@ -89,12 +111,17 @@ router.use('/', settingsRoutes);
 
 // @route   GET /api/me
 // @desc    Returns the currently authenticated user's profile and settings
-router.get('/me', (req, res) => {
-  res.status(200).json({
-    success: true,
-    user: formatUserForViewer(req.user, { isSelf: true }),
-  });
-});
+router.get(
+  '/me',
+  asyncHandler(async (req, res) => {
+    const user = formatUserForViewer(req.user, { isSelf: true });
+    await hydrateAvatarUrls(user);
+    res.status(200).json({
+      success: true,
+      user,
+    });
+  })
+);
 
 // @route   GET /api/users?search=
 // @desc    Searches registered users excluding myself and anyone blocked either way,
@@ -125,7 +152,7 @@ router.get(
     }
 
     const users = await User.find(filter)
-      .select('name username bio email avatar lastSeen settings createdAt')
+      .select('name username bio email avatar avatarKey lastSeen settings createdAt')
       .sort({ name: 1 })
       .lean();
 
@@ -179,6 +206,8 @@ router.get(
       };
     });
 
+    await hydrateAvatarUrls(enrichedUsers);
+
     res.status(200).json({
       success: true,
       users: enrichedUsers,
@@ -198,8 +227,8 @@ router.get(
       status: 'accepted',
       $or: [{ requester: req.user._id }, { recipient: req.user._id }],
     })
-      .populate('requester', 'name username bio email avatar lastSeen settings createdAt')
-      .populate('recipient', 'name username bio email avatar lastSeen settings createdAt')
+      .populate('requester', 'name username bio email avatar avatarKey lastSeen settings createdAt')
+      .populate('recipient', 'name username bio email avatar avatarKey lastSeen settings createdAt')
       .lean();
 
     const contacts = acceptedConnections
@@ -216,6 +245,8 @@ router.get(
       })
       .filter(Boolean)
       .sort((a, b) => a.name.localeCompare(b.name));
+
+    await hydrateAvatarUrls(contacts);
 
     res.status(200).json({
       success: true,
@@ -235,7 +266,7 @@ router.get(
       recipient: req.user._id,
       status: 'pending',
     })
-      .populate('requester', 'name username bio email avatar lastSeen settings createdAt')
+      .populate('requester', 'name username bio email avatar avatarKey lastSeen settings createdAt')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -245,6 +276,8 @@ router.get(
         ...r,
         requester: formatUserForViewer(r.requester, { isContact: false }),
       }));
+
+    await hydrateAvatarUrls(visibleRequests);
 
     res.status(200).json({
       success: true,
@@ -264,7 +297,7 @@ router.get(
       requester: req.user._id,
       status: 'pending',
     })
-      .populate('recipient', 'name username bio email avatar lastSeen settings createdAt')
+      .populate('recipient', 'name username bio email avatar avatarKey lastSeen settings createdAt')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -274,6 +307,8 @@ router.get(
         ...r,
         recipient: formatUserForViewer(r.recipient, { isContact: false }),
       }));
+
+    await hydrateAvatarUrls(visibleRequests);
 
     res.status(200).json({
       success: true,
@@ -293,20 +328,28 @@ router.post(
     assertValidObjectId(targetId, 'user ID');
 
     if (targetId === myId) {
-      throw createHttpError(400, 'You cannot send a connection request to yourself');
+      throw createHttpError(
+        400,
+        'You cannot send a connection request to yourself.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
 
     const targetExists = await User.exists({ _id: targetId });
     if (!targetExists) {
-      throw createHttpError(404, 'User not found');
+      throw createHttpError(404, 'This user could not be found.', ERROR_CODES.USER_NOT_FOUND);
     }
 
     const block = await getBlockBetween(myId, targetId);
     if (block) {
       if (block.blocker.toString() === targetId) {
-        throw createHttpError(403, 'Cannot send request: you are blocked by this user');
+        throw createHttpError(403, 'This user is not available.', ERROR_CODES.NOT_ALLOWED);
       }
-      throw createHttpError(403, 'Unblock this user before sending a connection request');
+      throw createHttpError(
+        403,
+        'Please unblock this user before sending a connection request.',
+        ERROR_CODES.NOT_ALLOWED
+      );
     }
 
     const pairKey = Connection.buildPairKey(myId, targetId);
@@ -318,16 +361,18 @@ router.post(
       await existingConn.save();
 
       const populated = await Connection.findById(existingConn._id)
-        .populate('requester', 'name email avatar createdAt')
-        .populate('recipient', 'name email avatar createdAt')
+        .populate('requester', 'name email avatar avatarKey createdAt')
+        .populate('recipient', 'name email avatar avatarKey createdAt')
         .lean();
 
+      const safeReq = {
+        ...populated,
+        requester: formatUserForViewer(populated.requester, { isContact: true }),
+        recipient: formatUserForViewer(populated.recipient, { isContact: true }),
+      };
+      await hydrateAvatarUrls(safeReq);
+
       if (io) {
-        const safeReq = {
-          ...populated,
-          requester: formatUserForViewer(populated.requester, { isContact: true }),
-          recipient: formatUserForViewer(populated.recipient, { isContact: true }),
-        };
         io.to(targetId).emit('request:accepted', {
           request: safeReq,
           contact: safeReq.recipient,
@@ -342,7 +387,7 @@ router.post(
       return res.status(200).json({
         success: true,
         autoAccepted: true,
-        request: populated,
+        request: safeReq,
       });
     };
 
@@ -350,12 +395,20 @@ router.post(
 
     if (connection) {
       if (connection.status === 'accepted') {
-        throw createHttpError(409, 'You are already connected with this user');
+        throw createHttpError(
+          409,
+          'You are already connected with this person.',
+          ERROR_CODES.CONFLICT
+        );
       }
 
       if (connection.status === 'pending') {
         if (connection.requester.toString() === myId) {
-          throw createHttpError(409, 'Connection request already sent');
+          throw createHttpError(
+            409,
+            'You already sent a connection request to this person.',
+            ERROR_CODES.CONFLICT
+          );
         }
         // Simultaneous / mutual request: target already requested me -> accept both
         return acceptExistingMutualRequest(connection);
@@ -382,24 +435,35 @@ router.post(
           if (raced && raced.status === 'pending' && raced.requester.toString() === targetId) {
             return acceptExistingMutualRequest(raced);
           }
-          throw createHttpError(409, 'Connection request already exists');
+          throw createHttpError(
+            409,
+            'A connection request already exists.',
+            ERROR_CODES.CONFLICT
+          );
         }
         throw err;
       }
     }
 
     const populated = await Connection.findById(connection._id)
-      .populate('requester', 'name email avatar createdAt')
-      .populate('recipient', 'name email avatar createdAt')
+      .populate('requester', 'name email avatar avatarKey createdAt')
+      .populate('recipient', 'name email avatar avatarKey createdAt')
       .lean();
 
+    const safePopulated = {
+      ...populated,
+      requester: formatUserForViewer(populated.requester, { isContact: false }),
+      recipient: formatUserForViewer(populated.recipient, { isContact: false }),
+    };
+    await hydrateAvatarUrls(safePopulated);
+
     if (io) {
-      io.to(targetId).emit('request:received', { request: populated });
+      io.to(targetId).emit('request:received', { request: safePopulated });
     }
 
     res.status(201).json({
       success: true,
-      request: populated,
+      request: safePopulated,
     });
   })
 );
@@ -416,38 +480,55 @@ router.patch(
 
     const connection = await Connection.findById(id);
     if (!connection) {
-      throw createHttpError(404, 'Connection request not found');
+      throw createHttpError(404, 'Connection request not found.', ERROR_CODES.NOT_FOUND);
     }
 
     if (connection.recipient.toString() !== myId) {
-      throw createHttpError(403, 'Only the recipient can accept this request');
+      throw createHttpError(
+        403,
+        'Only the person who received this request can accept it.',
+        ERROR_CODES.NOT_ALLOWED
+      );
     }
 
     if (connection.status !== 'pending') {
-      throw createHttpError(400, `Request is already ${connection.status}`);
+      throw createHttpError(
+        400,
+        'This request has already been answered.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
 
     const requesterId = connection.requester.toString();
     const block = await getBlockBetween(myId, requesterId);
     if (block) {
-      throw createHttpError(403, 'Cannot accept request while a block exists');
+      if (block.blocker.toString() === myId) {
+        throw createHttpError(
+          403,
+          'Please unblock this user before accepting their request.',
+          ERROR_CODES.NOT_ALLOWED
+        );
+      }
+      throw createHttpError(403, 'This user is not available.', ERROR_CODES.NOT_ALLOWED);
     }
 
     connection.status = 'accepted';
     await connection.save();
 
     const populated = await Connection.findById(connection._id)
-      .populate('requester', 'name username bio email avatar lastSeen settings createdAt')
-      .populate('recipient', 'name username bio email avatar lastSeen settings createdAt')
+      .populate('requester', 'name username bio email avatar avatarKey lastSeen settings createdAt')
+      .populate('recipient', 'name username bio email avatar avatarKey lastSeen settings createdAt')
       .lean();
+
+    const safeReq = {
+      ...populated,
+      requester: formatUserForViewer(populated.requester, { isContact: true }),
+      recipient: formatUserForViewer(populated.recipient, { isContact: true }),
+    };
+    await hydrateAvatarUrls(safeReq);
 
     const io = req.app.get('io');
     if (io) {
-      const safeReq = {
-        ...populated,
-        requester: formatUserForViewer(populated.requester, { isContact: true }),
-        recipient: formatUserForViewer(populated.recipient, { isContact: true }),
-      };
       io.to(requesterId).emit('request:accepted', {
         request: safeReq,
         contact: safeReq.recipient,
@@ -461,7 +542,7 @@ router.patch(
 
     res.status(200).json({
       success: true,
-      request: populated,
+      request: safeReq,
     });
   })
 );
@@ -478,15 +559,23 @@ router.patch(
 
     const connection = await Connection.findById(id);
     if (!connection) {
-      throw createHttpError(404, 'Connection request not found');
+      throw createHttpError(404, 'Connection request not found.', ERROR_CODES.NOT_FOUND);
     }
 
     if (connection.recipient.toString() !== myId) {
-      throw createHttpError(403, 'Only the recipient can reject this request');
+      throw createHttpError(
+        403,
+        'Only the person who received this request can decline it.',
+        ERROR_CODES.NOT_ALLOWED
+      );
     }
 
     if (connection.status !== 'pending') {
-      throw createHttpError(400, `Request is already ${connection.status}`);
+      throw createHttpError(
+        400,
+        'This request has already been answered.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
 
     connection.status = 'rejected';
@@ -524,15 +613,23 @@ router.delete(
 
     const connection = await Connection.findById(id);
     if (!connection) {
-      throw createHttpError(404, 'Connection request not found');
+      throw createHttpError(404, 'Connection request not found.', ERROR_CODES.NOT_FOUND);
     }
 
     if (connection.requester.toString() !== myId) {
-      throw createHttpError(403, 'Only the sender can cancel this request');
+      throw createHttpError(
+        403,
+        'You can only cancel requests that you sent.',
+        ERROR_CODES.NOT_ALLOWED
+      );
     }
 
     if (connection.status !== 'pending') {
-      throw createHttpError(400, 'Only pending requests can be cancelled');
+      throw createHttpError(
+        400,
+        'Only waiting requests can be cancelled.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
 
     const recipientId = connection.recipient.toString();
@@ -562,9 +659,11 @@ router.get(
   '/blocks',
   asyncHandler(async (req, res) => {
     const blocks = await Block.find({ blocker: req.user._id })
-      .populate('blocked', 'name email avatar createdAt')
+      .populate('blocked', 'name username email avatar avatarKey createdAt')
       .sort({ createdAt: -1 })
       .lean();
+
+    await hydrateAvatarUrls(blocks);
 
     res.status(200).json({
       success: true,
@@ -584,12 +683,12 @@ router.post(
     assertValidObjectId(targetId, 'user ID');
 
     if (targetId === myId) {
-      throw createHttpError(400, 'You cannot block yourself');
+      throw createHttpError(400, 'You cannot block yourself.', ERROR_CODES.VALIDATION_ERROR);
     }
 
     const targetExists = await User.exists({ _id: targetId });
     if (!targetExists) {
-      throw createHttpError(404, 'User not found');
+      throw createHttpError(404, 'This user could not be found.', ERROR_CODES.USER_NOT_FOUND);
     }
 
     await Block.findOneAndUpdate(
@@ -634,7 +733,7 @@ router.delete(
     });
 
     if (!deleted) {
-      throw createHttpError(404, 'User is not in your blocked list');
+      throw createHttpError(404, 'This person is not in your blocked list.', ERROR_CODES.NOT_FOUND);
     }
 
     const io = req.app.get('io');
@@ -663,7 +762,7 @@ router.get(
 
     const partnerExists = await User.exists({ _id: userId });
     if (!partnerExists) {
-      throw createHttpError(404, 'User not found');
+      throw createHttpError(404, 'This user could not be found.', ERROR_CODES.USER_NOT_FOUND);
     }
 
     // Enforce accepted connection & no blocks either way (throws 403 otherwise)
@@ -691,12 +790,14 @@ router.get(
         .lean(),
     ]);
 
+    const hydratedMessages = await hydrateMessagesList(messagesDesc.reverse());
+
     const totalPages = Math.ceil(totalMessages / limit) || 1;
     const hasMore = skip + messagesDesc.length < totalMessages;
 
     res.status(200).json({
       success: true,
-      messages: messagesDesc.reverse(),
+      messages: hydratedMessages,
       pagination: {
         page,
         limit,
@@ -704,6 +805,62 @@ router.get(
         totalPages,
         hasMore,
       },
+    });
+  })
+);
+
+// @route   GET /api/messages/:messageId/file-url
+// @desc    Generates a fresh 1-hour presigned S3 GET URL for a chat attachment after re-checking permissions
+router.get(
+  '/messages/:messageId/file-url',
+  asyncHandler(async (req, res) => {
+    const { messageId } = req.params;
+    assertValidObjectId(messageId, 'message ID');
+
+    const message = await Message.findById(messageId).lean();
+    if (!message) {
+      throw createHttpError(
+        404,
+        'This message could not be found.',
+        ERROR_CODES.NOT_FOUND
+      );
+    }
+
+    const myId = req.user._id.toString();
+
+    if (message.group) {
+      await assertGroupMember(message.group, req.user._id);
+    } else {
+      const senderId = message.sender?.toString();
+      const receiverId = message.receiver?.toString();
+      if (senderId !== myId && receiverId !== myId) {
+        throw createHttpError(
+          403,
+          'You cannot view this file.',
+          ERROR_CODES.NOT_ALLOWED
+        );
+      }
+      const partnerId = senderId === myId ? receiverId : senderId;
+      await assertCanChat(req.user._id, partnerId);
+    }
+
+    if (!message.file?.key) {
+      return res.status(200).json({
+        success: true,
+        unavailable: true,
+        key: '',
+        url: '',
+        expiresAt: 0,
+      });
+    }
+
+    const url = await getPresignedGetUrl(message.file.key);
+    return res.status(200).json({
+      success: true,
+      unavailable: !url,
+      key: message.file.key,
+      url,
+      expiresAt: url ? Date.now() + PRESIGNED_URL_TTL_SECONDS * 1000 : 0,
     });
   })
 );
@@ -760,10 +917,12 @@ router.post(
   }),
   uploadSingleFile,
   asyncHandler(async (req, res) => {
-    if (!isCloudinaryConfigured()) {
+    if (!isS3Configured()) {
+      console.error('Upload error: AWS S3 environment variables are missing');
       throw createHttpError(
         500,
-        'Cloudinary is not configured on the server (.env missing CLOUDINARY_* keys)'
+        'File upload is temporarily unavailable. Please try again later.',
+        ERROR_CODES.UPLOAD_FAILED
       );
     }
 
@@ -774,30 +933,54 @@ router.post(
       await assertUploadTargetAllowed(req.user._id, { receiverId, groupId });
     }
 
-    const { category, resourceType, sanitizedName, mimeType, size } =
+    const { category, sanitizedName, ext, mimeType, size } =
       validateUploadedFile(req.file);
 
-    const stem = path.parse(sanitizedName).name;
-    const publicId =
-      resourceType === 'raw'
-        ? `${Date.now()}-${sanitizedName}`
-        : `${Date.now()}-${stem}`;
+    // Validate client-supplied duration for audio before uploading
+    let clientDuration = 0;
+    const rawDuration = req.body?.duration ?? req.query.duration;
+    if (category === 'audio' && rawDuration !== undefined && rawDuration !== '') {
+      const parsed = Number(rawDuration);
+      if (
+        !Number.isFinite(parsed) ||
+        parsed <= 0 ||
+        parsed > MAX_AUDIO_DURATION_SECONDS
+      ) {
+        throw createHttpError(
+          400,
+          'Voice messages must be between 1 second and 5 minutes long.',
+          ERROR_CODES.VALIDATION_ERROR
+        );
+      }
+      clientDuration = Math.round(parsed);
+    }
 
-    const uploaded = await uploadBufferToCloudinary(req.file.buffer, {
-      resource_type: resourceType,
-      public_id: publicId,
+    const key = buildChatObjectKey(req.user._id, ext);
+
+    await uploadBufferToS3({
+      key,
+      buffer: req.file.buffer,
+      contentType: mimeType,
     });
+
+    const url = await getPresignedGetUrl(key);
+    const expiresAt = url ? Date.now() + PRESIGNED_URL_TTL_SECONDS * 1000 : 0;
+
+    const fileMetadata = {
+      key,
+      url,
+      name: sanitizedName,
+      size,
+      mimeType,
+      duration: clientDuration,
+      expiresAt,
+    };
 
     res.status(201).json({
       success: true,
       type: category,
-      file: {
-        url: uploaded.secure_url,
-        publicId: uploaded.public_id,
-        name: sanitizedName,
-        size,
-        mimeType,
-      },
+      ...fileMetadata,
+      file: fileMetadata,
     });
   })
 );

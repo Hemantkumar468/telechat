@@ -8,6 +8,7 @@ const rateLimit = require('express-rate-limit');
 const { Server } = require('socket.io');
 
 const connectDB = require('./config/db');
+const { logS3StartupStatus } = require('./config/s3');
 const passport = require('./config/passport');
 const authRoutes = require('./routes/auth');
 const apiRoutes = require('./routes/api');
@@ -75,7 +76,11 @@ const authLimiter = rateLimit({
   max: 100,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { success: false, message: 'Too many auth requests, please try again later.' },
+  message: {
+    success: false,
+    code: 'RATE_LIMITED',
+    message: 'Too many sign-in attempts. Please wait a few minutes and try again.',
+  },
 });
 
 const apiLimiter = rateLimit({
@@ -83,7 +88,11 @@ const apiLimiter = rateLimit({
   max: isProduction ? 300 : 1000,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { success: false, message: 'Too many API requests, please slow down.' },
+  message: {
+    success: false,
+    code: 'RATE_LIMITED',
+    message: 'You are sending requests too quickly. Please wait a moment and try again.',
+  },
 });
 
 app.use('/auth', authLimiter);
@@ -121,6 +130,8 @@ const startServer = async () => {
     console.error('Missing MONGO_URI environment variable.');
     process.exit(1);
   }
+
+  logS3StartupStatus();
 
   try {
     await connectDB();

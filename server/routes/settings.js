@@ -8,9 +8,12 @@ const Block = require('../models/Block');
 const Group = require('../models/Group');
 const { getTokenCookieOptions } = require('./auth');
 const {
-  isCloudinaryConfigured,
-  uploadBufferToCloudinary,
-} = require('../config/cloudinary');
+  isS3Configured,
+  buildAvatarObjectKey,
+  uploadBufferToS3,
+  deleteObjectFromS3,
+} = require('../config/s3');
+const { hydrateAvatarUrls } = require('../utils/s3Media');
 const {
   MEDIA_RULES,
   validateUploadedFile,
@@ -26,27 +29,26 @@ const {
   createSystemMessageAndEmit,
 } = require('../utils/groupHelpers');
 const { syncUserPresence } = require('../socket/socketHandler');
+const { AppError, ERROR_CODES, defaultCodeForStatus } = require('../utils/AppError');
 
 const router = express.Router();
 
 const asyncHandler = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 
-const createHttpError = (statusCode, message) => {
-  const error = new Error(message);
-  error.statusCode = statusCode;
-  return error;
-};
+const createHttpError = (statusCode, message, code) =>
+  new AppError(message, statusCode, code || defaultCodeForStatus(statusCode));
 
 const stripControlChars = (str) => str.replace(/[\u0000-\u001F\u007F]/g, '');
 
 const USERNAME_REGEX = /^[a-z0-9_]{3,20}$/;
+const MAX_AVATAR_BYTES = 5 * 1024 * 1024; // 5 MB
 
-// Multer memory storage capped at 10 MB for avatar images
+// Multer memory storage capped at 5 MB for avatar images
 const uploadAvatarMiddleware = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: MEDIA_RULES.image.maxBytes,
+    fileSize: MAX_AVATAR_BYTES,
     files: 1,
   },
 }).fields([
@@ -56,14 +58,18 @@ const uploadAvatarMiddleware = multer({
 
 // @route   GET /api/settings
 // @desc    Returns the logged-in user's profile and normalized settings
-router.get('/settings', (req, res) => {
-  const selfUser = formatUserForViewer(req.user, { isSelf: true });
-  res.status(200).json({
-    success: true,
-    user: selfUser,
-    settings: selfUser.settings,
-  });
-});
+router.get(
+  '/settings',
+  asyncHandler(async (req, res) => {
+    const selfUser = formatUserForViewer(req.user, { isSelf: true });
+    await hydrateAvatarUrls(selfUser);
+    res.status(200).json({
+      success: true,
+      user: selfUser,
+      settings: selfUser.settings,
+    });
+  })
+);
 
 // @route   PATCH /api/settings
 // @desc    Validates whitelisted settings keys, updates DB, and emits settings:updated
@@ -79,10 +85,11 @@ router.patch(
     ).select('-__v');
 
     if (!updatedUser) {
-      throw createHttpError(404, 'User not found');
+      throw createHttpError(404, 'Account not found.', ERROR_CODES.USER_NOT_FOUND);
     }
 
     const formattedUser = formatUserForViewer(updatedUser, { isSelf: true });
+    await hydrateAvatarUrls(formattedUser);
     const io = req.app.get('io');
     const myId = req.user._id.toString();
 
@@ -118,7 +125,7 @@ router.get(
         success: true,
         valid: false,
         available: false,
-        message: 'Username must be 3-20 lowercase letters, numbers, or underscores',
+        message: 'Username must be 3–20 lowercase letters, numbers, or underscores.',
       });
     }
 
@@ -142,13 +149,21 @@ router.patch(
   asyncHandler(async (req, res) => {
     const body = req.body;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      throw createHttpError(400, 'Profile payload must be a JSON object');
+      throw createHttpError(
+        400,
+        'Please check your profile details and try again.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
 
     const allowedKeys = new Set(['name', 'username', 'bio']);
     for (const key of Object.keys(body)) {
       if (!allowedKeys.has(key)) {
-        throw createHttpError(400, `Unsupported profile field: ${key}`);
+        throw createHttpError(
+          400,
+          'Some profile details cannot be changed here.',
+          ERROR_CODES.VALIDATION_ERROR
+        );
       }
     }
 
@@ -157,22 +172,30 @@ router.patch(
 
     if (body.name !== undefined) {
       if (typeof body.name !== 'string') {
-        throw createHttpError(400, 'Name must be a string');
+        throw createHttpError(400, 'Please enter a valid name.', ERROR_CODES.VALIDATION_ERROR);
       }
       const cleanName = stripControlChars(body.name).trim();
-      if (!cleanName || cleanName.length > 60) {
-        throw createHttpError(400, 'Name must be between 1 and 60 characters');
+      if (cleanName.length < 2 || cleanName.length > 50) {
+        throw createHttpError(
+          400,
+          'Name must be between 2 and 50 characters.',
+          ERROR_CODES.VALIDATION_ERROR
+        );
       }
       mongoSet.name = cleanName;
     }
 
     if (body.bio !== undefined) {
       if (typeof body.bio !== 'string') {
-        throw createHttpError(400, 'Bio must be a string');
+        throw createHttpError(400, 'Please enter a valid bio.', ERROR_CODES.VALIDATION_ERROR);
       }
       const cleanBio = stripControlChars(body.bio).trim();
       if (cleanBio.length > 150) {
-        throw createHttpError(400, 'Bio must be 150 characters or less');
+        throw createHttpError(
+          400,
+          'Bio cannot be longer than 150 characters.',
+          ERROR_CODES.VALIDATION_ERROR
+        );
       }
       mongoSet.bio = cleanBio;
     }
@@ -181,13 +204,18 @@ router.patch(
       if (body.username === '' || body.username === null) {
         mongoUnset.username = 1;
       } else if (typeof body.username !== 'string') {
-        throw createHttpError(400, 'Username must be a string');
+        throw createHttpError(
+          400,
+          'Please enter a valid username.',
+          ERROR_CODES.VALIDATION_ERROR
+        );
       } else {
         const cleanUsername = stripControlChars(body.username).trim().toLowerCase();
         if (!USERNAME_REGEX.test(cleanUsername)) {
           throw createHttpError(
             400,
-            'Username must be 3-20 characters using lowercase letters, numbers, or underscores'
+            'Username must be 3–20 characters using only lowercase letters, numbers, or underscores.',
+            ERROR_CODES.VALIDATION_ERROR
           );
         }
 
@@ -196,14 +224,22 @@ router.patch(
           _id: { $ne: req.user._id },
         });
         if (existingOwner) {
-          throw createHttpError(409, 'Username is already taken');
+          throw createHttpError(
+            409,
+            'That username is already taken. Try another one.',
+            ERROR_CODES.USERNAME_TAKEN
+          );
         }
         mongoSet.username = cleanUsername;
       }
     }
 
     if (Object.keys(mongoSet).length === 0 && Object.keys(mongoUnset).length === 0) {
-      throw createHttpError(400, 'Provide name, username, or bio to update');
+      throw createHttpError(
+        400,
+        'Please enter a name, username, or bio to save.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
 
     const updateDoc = {};
@@ -218,12 +254,17 @@ router.patch(
       }).select('-__v');
     } catch (err) {
       if (err.code === 11000) {
-        throw createHttpError(409, 'Username is already taken');
+        throw createHttpError(
+          409,
+          'That username is already taken. Try another one.',
+          ERROR_CODES.USERNAME_TAKEN
+        );
       }
       throw err;
     }
 
     const formattedUser = formatUserForViewer(updatedUser, { isSelf: true });
+    await hydrateAvatarUrls(formattedUser);
     const io = req.app.get('io');
 
     if (io) {
@@ -241,45 +282,70 @@ router.patch(
 );
 
 // @route   POST /api/profile/avatar
-// @desc    Uploads a profile avatar image (JPG/PNG/WEBP, max 10 MB) to Cloudinary
+// @desc    Uploads a profile avatar image (JPG/PNG/WEBP, max 5 MB) to private AWS S3
 router.post(
   '/profile/avatar',
   uploadAvatarMiddleware,
   asyncHandler(async (req, res) => {
-    if (!isCloudinaryConfigured()) {
+    if (!isS3Configured()) {
+      console.error('Avatar upload error: AWS S3 environment variables are missing');
       throw createHttpError(
         500,
-        'Cloudinary is not configured on the server (.env missing CLOUDINARY_* keys)'
+        'Photo upload is temporarily unavailable. Please try again later.',
+        ERROR_CODES.UPLOAD_FAILED
       );
     }
 
     const uploadedFile =
       req.files?.file?.[0] || req.files?.avatar?.[0] || req.file;
 
-    const { category, resourceType, sanitizedName } =
+    const { category, ext, mimeType, size } =
       validateUploadedFile(uploadedFile);
 
     if (category !== 'image') {
       throw createHttpError(
         400,
-        'Avatar must be an image file (jpg, png, or webp)'
+        'Please choose a photo file (JPG, PNG, or WEBP).',
+        ERROR_CODES.FILE_TYPE_NOT_ALLOWED
       );
     }
 
-    const stem = path.parse(sanitizedName).name;
-    const uploaded = await uploadBufferToCloudinary(uploadedFile.buffer, {
-      folder: 'telechat_avatars',
-      resource_type: resourceType,
-      public_id: `${req.user._id}-${Date.now()}-${stem}`,
+    if (size > MAX_AVATAR_BYTES) {
+      throw createHttpError(
+        413,
+        'Profile photo must be 5 MB or less.',
+        ERROR_CODES.FILE_TOO_LARGE
+      );
+    }
+
+    const oldAvatarKey = req.user.avatarKey || '';
+    const avatarKey = buildAvatarObjectKey(req.user._id, ext);
+
+    await uploadBufferToS3({
+      key: avatarKey,
+      buffer: uploadedFile.buffer,
+      contentType: mimeType,
     });
 
     const updatedUser = await User.findByIdAndUpdate(
       req.user._id,
-      { $set: { avatar: uploaded.secure_url } },
+      {
+        $set: {
+          avatar: '',
+          avatarKey,
+        },
+      },
       { new: true }
     ).select('-__v');
 
+    if (oldAvatarKey && oldAvatarKey !== avatarKey) {
+      await deleteObjectFromS3(oldAvatarKey).catch((err) => {
+        console.error('Old avatar cleanup failed:', err?.message || 'Cleanup error');
+      });
+    }
+
     const formattedUser = formatUserForViewer(updatedUser, { isSelf: true });
+    await hydrateAvatarUrls(formattedUser);
     const io = req.app.get('io');
 
     if (io) {
@@ -311,7 +377,8 @@ router.delete(
     if (!confirmEmail || confirmEmail !== req.user.email.toLowerCase()) {
       throw createHttpError(
         400,
-        'Please type your exact email address to confirm account deletion'
+        'Please type your exact email address to confirm deleting your account.',
+        ERROR_CODES.VALIDATION_ERROR
       );
     }
 
@@ -384,7 +451,8 @@ router.delete(
       }
     }
 
-    // 2. Delete all messages, connections, blocks, and the User record itself
+    // 2. Delete all messages, connections, blocks, avatar object, and the User record itself
+    const userAvatarKey = req.user.avatarKey || '';
     await Promise.all([
       Message.deleteMany({ $or: [{ sender: req.user._id }, { receiver: req.user._id }] }),
       Connection.deleteMany({
@@ -394,6 +462,7 @@ router.delete(
         $or: [{ blocker: req.user._id }, { blocked: req.user._id }],
       }),
       User.deleteOne({ _id: req.user._id }),
+      userAvatarKey ? deleteObjectFromS3(userAvatarKey).catch(() => {}) : Promise.resolve(),
     ]);
 
     // 3. Disconnect active sockets and clear the httpOnly JWT cookie

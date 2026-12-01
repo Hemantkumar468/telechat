@@ -46,7 +46,7 @@ passport.use(
         user = await User.findOne({ email });
         if (user) {
           user.googleId = googleId;
-          if (!user.avatar && avatar) user.avatar = avatar;
+          if (!user.avatar && !user.avatarKey && avatar) user.avatar = avatar;
           await user.save();
           return done(null, user);
         }

@@ -7,6 +7,8 @@ const { verifyTokenAndGetUser } = require('../middleware/authMiddleware');
 const { canUsersChat, getBlockedUserIdsFor } = require('../utils/relationship');
 const { validateOutgoingMessageContent } = require('../utils/mediaValidation');
 const { getGroupRoomName, isUserGroupMember } = require('../utils/groupHelpers');
+const { hydrateMessageMedia } = require('../utils/s3Media');
+const { ERROR_CODES } = require('../utils/AppError');
 const {
   normalizeSettings,
   canViewerSeeField,
@@ -16,6 +18,20 @@ const {
 // Tracks active socket connections per userId: Map<string, Set<string>>
 // Using a Set handles multiple open browser tabs per user accurately.
 const onlineUsers = new Map();
+
+/**
+ * Emits a standardized { success: false, code, message } error over Socket.io
+ * and passes the same object to the acknowledgement callback when provided.
+ */
+const sendSocketError = (socket, ack, code, message) => {
+  const payload = {
+    success: false,
+    code: code || ERROR_CODES.SERVER_ERROR,
+    message: message || 'Something went wrong. Please try again.',
+  };
+  socket.emit('error:message', payload);
+  return ack(payload);
+};
 
 /**
  * Validates that a target user ID from a socket payload is a valid ObjectId
@@ -122,7 +138,13 @@ const initializeSocket = (io) => {
       socket.userId = user._id.toString();
       next();
     } catch (error) {
-      next(new Error(`Authentication error: ${error.message}`));
+      const authErr = new Error('Your session has ended. Please sign in again.');
+      authErr.data = {
+        success: false,
+        code: ERROR_CODES.AUTH_REQUIRED,
+        message: 'Your session has ended. Please sign in again.',
+      };
+      next(authErr);
     }
   });
 
@@ -165,7 +187,12 @@ const initializeSocket = (io) => {
       const ack = typeof callback === 'function' ? callback : () => {};
       try {
         if (!payload || typeof payload !== 'object') {
-          return ack({ success: false, message: 'Invalid message payload' });
+          return sendSocketError(
+            socket,
+            ack,
+            ERROR_CODES.VALIDATION_ERROR,
+            'Could not send message. Please try again.'
+          );
         }
 
         // Security: senderId ALWAYS comes from the verified JWT, never from payload
@@ -173,32 +200,45 @@ const initializeSocket = (io) => {
         const { receiverId } = payload;
 
         if (!isValidTargetUserId(receiverId, senderId)) {
-          return ack({
-            success: false,
-            message: 'Valid receiverId (different from sender) is required',
-          });
+          return sendSocketError(
+            socket,
+            ack,
+            ERROR_CODES.VALIDATION_ERROR,
+            'Please choose a contact to message.'
+          );
         }
 
         let validatedContent;
         try {
-          validatedContent = validateOutgoingMessageContent(payload);
+          validatedContent = validateOutgoingMessageContent(payload, senderId);
         } catch (contentErr) {
-          return ack({ success: false, message: contentErr.message });
+          return sendSocketError(
+            socket,
+            ack,
+            contentErr.code || ERROR_CODES.VALIDATION_ERROR,
+            contentErr.message
+          );
         }
 
         const receiverExists = await User.exists({ _id: receiverId });
         if (!receiverExists) {
-          return ack({ success: false, message: 'Receiver does not exist' });
+          return sendSocketError(
+            socket,
+            ack,
+            ERROR_CODES.USER_NOT_FOUND,
+            'This user could not be found.'
+          );
         }
 
         // Re-check accepted connection and block status on every message
         const access = await canUsersChat(senderId, receiverId);
         if (!access.allowed) {
-          return ack({
-            success: false,
-            statusCode: 403,
-            message: access.message,
-          });
+          return sendSocketError(
+            socket,
+            ack,
+            access.code || ERROR_CODES.NOT_ALLOWED,
+            access.message
+          );
         }
 
         // Save to MongoDB BEFORE emitting to any socket room
@@ -208,10 +248,11 @@ const initializeSocket = (io) => {
           type: validatedContent.type,
           text: validatedContent.text,
           ...(validatedContent.file && { file: validatedContent.file }),
+          ...(validatedContent.duration > 0 && { duration: validatedContent.duration }),
           seen: false,
         });
 
-        const messageData = savedMessage.toObject();
+        const messageData = await hydrateMessageMedia(savedMessage);
 
         // Deliver to receiver's private room and sync across all sender tabs
         io.to(receiverId).emit('message:receive', messageData);
@@ -220,7 +261,12 @@ const initializeSocket = (io) => {
         return ack({ success: true, message: messageData });
       } catch (error) {
         console.error('Socket message:send error:', error.message);
-        return ack({ success: false, message: 'Failed to send message' });
+        return sendSocketError(
+          socket,
+          ack,
+          ERROR_CODES.SERVER_ERROR,
+          'Could not send your message. Please try again.'
+        );
       }
     });
 
@@ -229,31 +275,47 @@ const initializeSocket = (io) => {
       const ack = typeof callback === 'function' ? callback : () => {};
       try {
         if (!payload || typeof payload !== 'object') {
-          return ack({ success: false, message: 'Invalid group message payload' });
+          return sendSocketError(
+            socket,
+            ack,
+            ERROR_CODES.VALIDATION_ERROR,
+            'Could not send message. Please try again.'
+          );
         }
 
         const senderId = userId;
         const { groupId } = payload;
 
         if (typeof groupId !== 'string' || !mongoose.Types.ObjectId.isValid(groupId)) {
-          return ack({ success: false, message: 'Valid groupId is required' });
+          return sendSocketError(
+            socket,
+            ack,
+            ERROR_CODES.VALIDATION_ERROR,
+            'Please choose a valid group.'
+          );
         }
 
         let validatedContent;
         try {
-          validatedContent = validateOutgoingMessageContent(payload);
+          validatedContent = validateOutgoingMessageContent(payload, senderId);
         } catch (contentErr) {
-          return ack({ success: false, message: contentErr.message });
+          return sendSocketError(
+            socket,
+            ack,
+            contentErr.code || ERROR_CODES.VALIDATION_ERROR,
+            contentErr.message
+          );
         }
 
         // Re-check group membership in MongoDB (handles removed/left users still connected)
         const isMember = await isUserGroupMember(groupId, senderId);
         if (!isMember) {
-          return ack({
-            success: false,
-            statusCode: 403,
-            message: 'You are not a member of this group',
-          });
+          return sendSocketError(
+            socket,
+            ack,
+            ERROR_CODES.NOT_ALLOWED,
+            'You are not a member of this group.'
+          );
         }
 
         // Save to MongoDB BEFORE emitting to group room
@@ -263,18 +325,24 @@ const initializeSocket = (io) => {
           type: validatedContent.type,
           text: validatedContent.text,
           ...(validatedContent.file && { file: validatedContent.file }),
+          ...(validatedContent.duration > 0 && { duration: validatedContent.duration }),
           seen: false,
         });
 
-        await savedMessage.populate('sender', 'name username email avatar');
-        const messageData = savedMessage.toObject();
+        await savedMessage.populate('sender', 'name username email avatar avatarKey');
+        const messageData = await hydrateMessageMedia(savedMessage);
 
         io.to(getGroupRoomName(groupId)).emit('group:message:receive', messageData);
 
         return ack({ success: true, message: messageData });
       } catch (error) {
         console.error('Socket group:message:send error:', error.message);
-        return ack({ success: false, message: 'Failed to send group message' });
+        return sendSocketError(
+          socket,
+          ack,
+          ERROR_CODES.SERVER_ERROR,
+          'Could not send your message. Please try again.'
+        );
       }
     });
 
@@ -325,16 +393,22 @@ const initializeSocket = (io) => {
       try {
         const senderId = payload?.senderId;
         if (!isValidTargetUserId(senderId, userId)) {
-          return ack({ success: false, message: 'Invalid senderId' });
+          return sendSocketError(
+            socket,
+            ack,
+            ERROR_CODES.VALIDATION_ERROR,
+            'Could not mark messages as seen.'
+          );
         }
 
         const access = await canUsersChat(userId, senderId);
         if (!access.allowed) {
-          return ack({
-            success: false,
-            statusCode: 403,
-            message: access.message,
-          });
+          return sendSocketError(
+            socket,
+            ack,
+            access.code || ERROR_CODES.NOT_ALLOWED,
+            access.message
+          );
         }
 
         const result = await Message.updateMany(
@@ -353,7 +427,12 @@ const initializeSocket = (io) => {
         return ack({ success: true, modifiedCount: result.modifiedCount });
       } catch (error) {
         console.error('Socket message:seen error:', error.message);
-        return ack({ success: false, message: 'Failed to mark messages as seen' });
+        return sendSocketError(
+          socket,
+          ack,
+          ERROR_CODES.SERVER_ERROR,
+          'Could not update read status.'
+        );
       }
     });
 

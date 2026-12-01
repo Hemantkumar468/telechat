@@ -2,11 +2,18 @@ import React from 'react';
 import { Navigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { API_URL } from '../utils/api';
+import FormError from '../components/FormError';
+import { getFriendlyLoginError } from '../utils/errorMessages';
 
 const Login = () => {
   const { user, loading } = useAuth();
   const [searchParams] = useSearchParams();
   const errorParam = searchParams.get('error');
+  const reasonParam = searchParams.get('reason');
+  const loginMessage = getFriendlyLoginError({
+    errorCode: errorParam,
+    reason: reasonParam,
+  });
 
   // If the user already has a valid session cookie, redirect straight to /chat
   if (!loading && user) {
@@ -35,11 +42,7 @@ const Login = () => {
           Fast, real-time messaging powered by Google Sign-In. No passwords or phone numbers needed.
         </p>
 
-        {errorParam && (
-          <div className="error-banner" role="alert">
-            Google sign-in failed or was cancelled. Please try again.
-          </div>
-        )}
+        <FormError message={loginMessage} className="auth-inline-error" />
 
         <button type="button" className="btn-google" onClick={handleGoogleLogin}>
           <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">

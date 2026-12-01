@@ -1,32 +1,38 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const { AppError, ERROR_CODES } = require('../utils/AppError');
 
 /**
  * Shared helper used by both Express routes and Socket.io handshake middleware.
  * Verifies a JWT string and loads the corresponding User document from MongoDB.
- * Throws an Error with statusCode = 401 if the token is missing, invalid, or expired.
  */
 const verifyTokenAndGetUser = async (token) => {
   if (!token) {
-    const error = new Error('Not authorized, no token provided');
-    error.statusCode = 401;
-    throw error;
+    throw new AppError(
+      'Please sign in to continue.',
+      401,
+      ERROR_CODES.AUTH_REQUIRED
+    );
   }
 
   let decoded;
   try {
     decoded = jwt.verify(token, process.env.JWT_SECRET);
   } catch (jwtError) {
-    const error = new Error('Not authorized, invalid or expired token');
-    error.statusCode = 401;
-    throw error;
+    throw new AppError(
+      'Your session has ended. Please sign in again.',
+      401,
+      ERROR_CODES.AUTH_REQUIRED
+    );
   }
 
   const user = await User.findById(decoded.id).select('-__v');
   if (!user) {
-    const error = new Error('Not authorized, user no longer exists');
-    error.statusCode = 401;
-    throw error;
+    throw new AppError(
+      'Your session has ended. Please sign in again.',
+      401,
+      ERROR_CODES.AUTH_REQUIRED
+    );
   }
 
   return user;
@@ -45,6 +51,7 @@ const protect = async (req, res, next) => {
     if (error.statusCode === 401) {
       return res.status(401).json({
         success: false,
+        code: ERROR_CODES.AUTH_REQUIRED,
         message: error.message,
       });
     }

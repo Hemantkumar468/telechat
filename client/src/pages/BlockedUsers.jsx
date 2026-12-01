@@ -1,25 +1,34 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useSocket } from '../context/SocketContext';
+import { useToast } from '../context/ToastContext';
 import { apiFetch } from '../utils/api';
+import { getFriendlyErrorMessage } from '../utils/errorMessages';
 import Avatar from '../components/Avatar';
+import FormError from '../components/FormError';
+import FullPageError from '../components/FullPageError';
 
 const BlockedUsers = () => {
   const navigate = useNavigate();
   const { socket } = useSocket();
+  const { showToast } = useToast();
 
   const [blocks, setBlocks] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
+  const [actionError, setActionError] = useState('');
   const [unblockingId, setUnblockingId] = useState(null);
 
   const loadBlocks = useCallback(async () => {
-    setError('');
+    setLoadError('');
+    setActionError('');
     try {
       const data = await apiFetch('/api/blocks');
       setBlocks(data.blocks || []);
     } catch (err) {
-      setError(err.message || 'Failed to load blocked users');
+      setLoadError(
+        getFriendlyErrorMessage(err, 'Could not load your blocked list. Please try again.')
+      );
     } finally {
       setLoading(false);
     }
@@ -49,17 +58,39 @@ const BlockedUsers = () => {
   const handleUnblock = async (userId) => {
     if (unblockingId) return;
     setUnblockingId(userId);
-    setError('');
+    setActionError('');
 
     try {
       await apiFetch(`/api/blocks/${userId}`, { method: 'DELETE' });
       setBlocks((prev) => prev.filter((b) => b.blocked?._id !== userId));
+      showToast('User unblocked.', { type: 'success' });
     } catch (err) {
-      setError(err.message || 'Failed to unblock user');
+      const msg = getFriendlyErrorMessage(
+        err,
+        'Could not unblock this person. Please try again.'
+      );
+      setActionError(msg);
+      showToast(msg, { type: 'error' });
     } finally {
       setUnblockingId(null);
     }
   };
+
+  if (loadError && !loading && blocks.length === 0) {
+    return (
+      <FullPageError
+        title="Could not load blocked users"
+        message={loadError}
+        actionLabel="Try again"
+        onAction={() => {
+          setLoading(true);
+          loadBlocks();
+        }}
+        secondaryLabel="Back to Chats"
+        onSecondary={() => navigate('/chat')}
+      />
+    );
+  }
 
   return (
     <div className="screen-center">
@@ -69,11 +100,7 @@ const BlockedUsers = () => {
           Blocked users cannot search for you, send connection requests, or message you.
         </p>
 
-        {error && (
-          <div className="error-banner" role="alert">
-            {error}
-          </div>
-        )}
+        <FormError message={actionError} />
 
         <div className="blocked-list">
           {loading ? (

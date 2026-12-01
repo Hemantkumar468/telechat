@@ -1,4 +1,5 @@
 const Connection = require('../models/Connection');
+const { AppError, ERROR_CODES } = require('./AppError');
 
 const ALLOWED_THEMES = new Set(['light', 'dark', 'system']);
 const ALLOWED_PRIVACY = new Set(['everyone', 'contacts', 'nobody']);
@@ -67,6 +68,9 @@ const canViewerSeeField = (settingValue, isContact, isBlocked = false) => {
  * Formats a user object according to the target user's privacy settings and relationship.
  * Strips internal settings from other users and hides avatar/lastSeen when restricted.
  */
+const sanitizeLegacyAvatar = (avatar) =>
+  typeof avatar === 'string' && !avatar.includes('res.cloudinary.com/') ? avatar : '';
+
 const formatUserForViewer = (
   userDoc,
   { isContact = false, isBlocked = false, isSelf = false } = {}
@@ -74,6 +78,7 @@ const formatUserForViewer = (
   if (!userDoc) return null;
   const plain = typeof userDoc.toObject === 'function' ? userDoc.toObject() : userDoc;
   const settings = normalizeSettings(plain.settings);
+  const safePublicAvatar = sanitizeLegacyAvatar(plain.avatar);
 
   if (isSelf) {
     return {
@@ -82,7 +87,8 @@ const formatUserForViewer = (
       email: plain.email,
       username: plain.username || null,
       bio: plain.bio || '',
-      avatar: plain.avatar || '',
+      avatar: plain.avatarKey ? '' : safePublicAvatar,
+      ...(plain.avatarKey ? { _avatarKey: plain.avatarKey } : {}),
       lastSeen: plain.lastSeen || plain.createdAt || null,
       settings,
       createdAt: plain.createdAt,
@@ -111,7 +117,8 @@ const formatUserForViewer = (
     ...(plain.email && !isBlocked ? { email: plain.email } : {}),
     username: isBlocked ? null : plain.username || null,
     bio: isBlocked ? '' : plain.bio || '',
-    avatar: canSeePhoto ? plain.avatar || '' : '',
+    avatar: canSeePhoto && !plain.avatarKey ? safePublicAvatar : '',
+    ...(canSeePhoto && plain.avatarKey ? { _avatarKey: plain.avatarKey } : {}),
     lastSeen: canSeeLastSeen ? plain.lastSeen || null : null,
     canSeeOnline,
     createdAt: plain.createdAt,
@@ -145,23 +152,29 @@ const getAcceptedContactIdSet = async (userId) => {
  */
 const validateSettingsPatch = (body) => {
   if (!isPlainObject(body)) {
-    const err = new Error('Settings payload must be a JSON object');
-    err.statusCode = 400;
-    throw err;
+    throw new AppError(
+      'Please check your settings and try again.',
+      400,
+      ERROR_CODES.VALIDATION_ERROR
+    );
   }
 
   const keys = Object.keys(body);
   if (keys.length === 0) {
-    const err = new Error('Provide at least one setting field to update');
-    err.statusCode = 400;
-    throw err;
+    throw new AppError(
+      'Please choose at least one setting to save.',
+      400,
+      ERROR_CODES.VALIDATION_ERROR
+    );
   }
 
   for (const key of keys) {
     if (!ALLOWED_SETTINGS_KEYS.has(key)) {
-      const err = new Error(`Unsupported setting field: ${key}`);
-      err.statusCode = 400;
-      throw err;
+      throw new AppError(
+        'That setting cannot be changed.',
+        400,
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
   }
 
@@ -169,30 +182,31 @@ const validateSettingsPatch = (body) => {
 
   if (body.theme !== undefined) {
     if (!ALLOWED_THEMES.has(body.theme)) {
-      const err = new Error('theme must be "light", "dark", or "system"');
-      err.statusCode = 400;
-      throw err;
+      throw new AppError(
+        'Please pick Light, Dark, or System for your theme.',
+        400,
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
     mongoSet['settings.theme'] = body.theme;
   }
 
   if (body.notifications !== undefined) {
     if (!isPlainObject(body.notifications)) {
-      const err = new Error('notifications must be an object');
-      err.statusCode = 400;
-      throw err;
+      throw new AppError(
+        'Please check your notification settings.',
+        400,
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
     const notifKeys = Object.keys(body.notifications);
     for (const nk of notifKeys) {
-      if (!ALLOWED_NOTIFICATION_KEYS.has(nk)) {
-        const err = new Error(`Unsupported notifications key: ${nk}`);
-        err.statusCode = 400;
-        throw err;
-      }
-      if (typeof body.notifications[nk] !== 'boolean') {
-        const err = new Error(`notifications.${nk} must be a boolean`);
-        err.statusCode = 400;
-        throw err;
+      if (!ALLOWED_NOTIFICATION_KEYS.has(nk) || typeof body.notifications[nk] !== 'boolean') {
+        throw new AppError(
+          'Please turn notification options on or off cleanly.',
+          400,
+          ERROR_CODES.VALIDATION_ERROR
+        );
       }
       mongoSet[`settings.notifications.${nk}`] = body.notifications[nk];
     }
@@ -200,32 +214,31 @@ const validateSettingsPatch = (body) => {
 
   if (body.privacy !== undefined) {
     if (!isPlainObject(body.privacy)) {
-      const err = new Error('privacy must be an object');
-      err.statusCode = 400;
-      throw err;
+      throw new AppError(
+        'Please check your privacy settings.',
+        400,
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
     const privKeys = Object.keys(body.privacy);
     for (const pk of privKeys) {
-      if (!ALLOWED_PRIVACY_KEYS.has(pk)) {
-        const err = new Error(`Unsupported privacy key: ${pk}`);
-        err.statusCode = 400;
-        throw err;
-      }
-      if (!ALLOWED_PRIVACY.has(body.privacy[pk])) {
-        const err = new Error(
-          `privacy.${pk} must be "everyone", "contacts", or "nobody"`
+      if (!ALLOWED_PRIVACY_KEYS.has(pk) || !ALLOWED_PRIVACY.has(body.privacy[pk])) {
+        throw new AppError(
+          'Please pick Everyone, My contacts, or Nobody.',
+          400,
+          ERROR_CODES.VALIDATION_ERROR
         );
-        err.statusCode = 400;
-        throw err;
       }
       mongoSet[`settings.privacy.${pk}`] = body.privacy[pk];
     }
   }
 
   if (Object.keys(mongoSet).length === 0) {
-    const err = new Error('Provide at least one setting field to update');
-    err.statusCode = 400;
-    throw err;
+    throw new AppError(
+      'Please choose at least one setting to save.',
+      400,
+      ERROR_CODES.VALIDATION_ERROR
+    );
   }
 
   return mongoSet;

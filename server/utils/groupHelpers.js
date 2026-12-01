@@ -4,14 +4,13 @@ const User = require('../models/User');
 const Message = require('../models/Message');
 const { assertCanChat, getBlockBetween, getBlockedUserIdsFor } = require('./relationship');
 const { formatUserForViewer, getAcceptedContactIdSet } = require('./privacy');
+const { AppError, ERROR_CODES, defaultCodeForStatus } = require('./AppError');
+const { hydrateAvatarUrls, hydrateMessageMedia } = require('./s3Media');
 
 const getGroupRoomName = (groupId) => `group:${groupId.toString()}`;
 
-const createHttpError = (statusCode, message) => {
-  const error = new Error(message);
-  error.statusCode = statusCode;
-  return error;
-};
+const createHttpError = (statusCode, message, code) =>
+  new AppError(message, statusCode, code || defaultCodeForStatus(statusCode));
 
 /**
  * Finds a member subdocument inside a Group (works whether user is populated or an ObjectId).
@@ -30,12 +29,12 @@ const getMemberEntry = (group, userId) => {
 const assertGroupMember = async (groupId, userId) => {
   const group = await Group.findById(groupId);
   if (!group) {
-    throw createHttpError(404, 'Group not found');
+    throw createHttpError(404, 'Group not found.', ERROR_CODES.NOT_FOUND);
   }
 
   const member = getMemberEntry(group, userId);
   if (!member) {
-    throw createHttpError(403, 'You are not a member of this group');
+    throw createHttpError(403, 'You are not a member of this group.', ERROR_CODES.NOT_ALLOWED);
   }
 
   return { group, member };
@@ -47,7 +46,11 @@ const assertGroupMember = async (groupId, userId) => {
 const assertGroupAdmin = async (groupId, userId) => {
   const { group, member } = await assertGroupMember(groupId, userId);
   if (member.role !== 'admin') {
-    throw createHttpError(403, 'Only group admins can perform this action');
+    throw createHttpError(
+      403,
+      'Only group admins can make this change.',
+      ERROR_CODES.NOT_ALLOWED
+    );
   }
   return { group, member };
 };
@@ -64,11 +67,13 @@ const isUserGroupMember = async (groupId, userId) => {
 /**
  * Populates a Group's member user info and createdBy user info.
  */
-const populateGroupById = (groupId) =>
-  Group.findById(groupId)
-    .populate('members.user', 'name username bio email avatar lastSeen settings createdAt')
-    .populate('createdBy', 'name username bio email avatar lastSeen settings')
+const populateGroupById = async (groupId) => {
+  const populated = await Group.findById(groupId)
+    .populate('members.user', 'name username bio email avatar avatarKey lastSeen settings createdAt')
+    .populate('createdBy', 'name username bio email avatar avatarKey lastSeen settings')
     .lean();
+  return hydrateAvatarUrls(populated);
+};
 
 /**
  * Applies viewer privacy rules (profilePhoto, lastSeen, onlineStatus, blocks)
@@ -105,14 +110,15 @@ const sanitizeGroupForViewer = async (group, viewerUserId) => {
     })),
   };
 
-  if (group.lastMessage && group.lastMessage.sender) {
-    sanitized.lastMessage = {
-      ...group.lastMessage,
-      sender: sanitizeUser(group.lastMessage.sender),
-    };
+  if (group.lastMessage) {
+    const hydratedLast = await hydrateMessageMedia(group.lastMessage);
+    if (hydratedLast && hydratedLast.sender) {
+      hydratedLast.sender = sanitizeUser(hydratedLast.sender);
+    }
+    sanitized.lastMessage = hydratedLast;
   }
 
-  return sanitized;
+  return hydrateAvatarUrls(sanitized);
 };
 
 /**
@@ -136,11 +142,19 @@ const resolveValidNewMembers = async (
 
   for (const rawId of candidateIds) {
     if (typeof rawId !== 'string' && !(rawId instanceof mongoose.Types.ObjectId)) {
-      throw createHttpError(400, 'Each member ID must be a valid ID string');
+      throw createHttpError(
+        400,
+        'Please select valid contacts to add.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
     const idStr = rawId.toString().trim();
     if (!mongoose.Types.ObjectId.isValid(idStr)) {
-      throw createHttpError(400, `Invalid member ID: ${idStr}`);
+      throw createHttpError(
+        400,
+        'Please select valid contacts to add.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
     }
     if (seen.has(idStr)) {
       continue; // Deduplicate silently
@@ -152,7 +166,11 @@ const resolveValidNewMembers = async (
   for (const memberId of uniqueNewIds) {
     const exists = await User.exists({ _id: memberId });
     if (!exists) {
-      throw createHttpError(404, `User not found: ${memberId}`);
+      throw createHttpError(
+        404,
+        'One of the selected users could not be found.',
+        ERROR_CODES.USER_NOT_FOUND
+      );
     }
 
     // Must be an accepted contact of the acting creator/admin with no block either way
@@ -162,10 +180,7 @@ const resolveValidNewMembers = async (
     if (creatorIdStr !== actingIdStr) {
       const creatorBlock = await getBlockBetween(creatorIdStr, memberId);
       if (creatorBlock) {
-        throw createHttpError(
-          403,
-          'Cannot add a user who has a block with the group creator'
-        );
+        throw createHttpError(403, 'This user is not available.', ERROR_CODES.NOT_ALLOWED);
       }
     }
   }
@@ -185,8 +200,9 @@ const createSystemMessageAndEmit = async (io, groupId, actorUserId, text) => {
     seen: false,
   });
 
-  await sysMsg.populate('sender', 'name email avatar');
+  await sysMsg.populate('sender', 'name email avatar avatarKey');
   const messageData = sysMsg.toObject();
+  await hydrateAvatarUrls(messageData);
 
   if (io) {
     io.to(getGroupRoomName(groupId)).emit('group:message:receive', messageData);

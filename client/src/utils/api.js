@@ -1,3 +1,6 @@
+import axios from 'axios';
+import { FRIENDLY_MESSAGES, getFriendlyErrorMessage } from './errorMessages';
+
 // Backend base URL for REST, uploads, OAuth and Socket.io.
 // Set VITE_API_URL at build time (e.g. in the Netlify dashboard). The localhost
 // fallback is only used during local development (`npm run dev`).
@@ -10,27 +13,99 @@ if (!rawApiUrl && import.meta.env.PROD) {
 
 export const API_URL = rawApiUrl.replace(/\/+$/, '');
 
+let redirectingForSessionEnd = false;
+
+export const handleSessionEnded = () => {
+  if (typeof window === 'undefined') return;
+  if (window.location.pathname === '/login') return;
+  if (redirectingForSessionEnd) return;
+
+  redirectingForSessionEnd = true;
+  window.location.assign('/login?reason=session_ended');
+};
+
+export const apiClient = axios.create({
+  baseURL: API_URL,
+  withCredentials: true, // Essential for sending/receiving the httpOnly JWT cookie
+  timeout: 15000,
+  headers: {
+    'Content-Type': 'application/json',
+  },
+});
+
+apiClient.interceptors.request.use((config) => {
+  if (typeof FormData !== 'undefined' && config.data instanceof FormData && config.headers) {
+    delete config.headers['Content-Type'];
+  }
+  return config;
+});
+
+apiClient.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const status = error?.response?.status;
+    const skipAuthRedirect = Boolean(error?.config?.skipAuthRedirect);
+
+    if (status === 401 && !skipAuthRedirect) {
+      handleSessionEnded();
+    }
+
+    const friendlyMessage = getFriendlyErrorMessage(
+      error,
+      status === 401 ? FRIENDLY_MESSAGES.SESSION_ENDED : FRIENDLY_MESSAGES.DEFAULT
+    );
+
+    const normalizedError = new Error(friendlyMessage);
+    normalizedError.status = status;
+    normalizedError.code = error?.response?.data?.code || error?.code;
+    normalizedError.response = error?.response;
+    normalizedError.isOffline =
+      typeof navigator !== 'undefined' && navigator.onLine === false
+        ? true
+        : error?.code === 'ERR_NETWORK';
+    normalizedError.isTimeout = error?.code === 'ECONNABORTED';
+    normalizedError.originalError = error;
+
+    return Promise.reject(normalizedError);
+  }
+);
+
 /**
- * Shared fetch wrapper that always includes httpOnly cookies via credentials: 'include'.
- * Throws an Error with `status` attached if the server responds with a non-2xx status.
+ * Shared Axios-backed request helper with httpOnly JWT cookies and friendly errors.
  */
 export const apiFetch = async (path, options = {}) => {
-  const response = await fetch(`${API_URL}${path}`, {
-    ...options,
-    credentials: 'include', // Essential for sending/receiving the httpOnly JWT cookie
-    headers: {
-      'Content-Type': 'application/json',
-      ...options.headers,
-    },
-  });
+  const {
+    method = 'GET',
+    body,
+    headers,
+    skipAuthRedirect = false,
+    timeout,
+    signal,
+  } = options;
 
-  const data = await response.json().catch(() => ({}));
-
-  if (!response.ok) {
-    const error = new Error(data.message || `Request failed (${response.status})`);
-    error.status = response.status;
-    throw error;
+  let data = body;
+  if (
+    typeof body === 'string' &&
+    (!headers ||
+      !headers['Content-Type'] ||
+      headers['Content-Type'].includes('application/json'))
+  ) {
+    try {
+      data = JSON.parse(body);
+    } catch {
+      data = body;
+    }
   }
 
-  return data;
+  const response = await apiClient.request({
+    url: path,
+    method,
+    data,
+    headers,
+    skipAuthRedirect,
+    timeout,
+    signal,
+  });
+
+  return response.data;
 };
