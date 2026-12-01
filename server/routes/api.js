@@ -1,0 +1,768 @@
+const express = require('express');
+const path = require('path');
+const mongoose = require('mongoose');
+const multer = require('multer');
+const User = require('../models/User');
+const Message = require('../models/Message');
+const Connection = require('../models/Connection');
+const Block = require('../models/Block');
+const { protect } = require('../middleware/authMiddleware');
+const {
+  getBlockBetween,
+  getBlockedUserIdsFor,
+  assertCanChat,
+} = require('../utils/relationship');
+const {
+  isCloudinaryConfigured,
+  uploadBufferToCloudinary,
+} = require('../config/cloudinary');
+const {
+  MAX_UPLOAD_BYTES,
+  validateUploadedFile,
+} = require('../utils/mediaValidation');
+const { assertGroupMember } = require('../utils/groupHelpers');
+const groupRoutes = require('./groups');
+
+const router = express.Router();
+
+// Small wrapper so async route errors automatically go to errorHandler.js
+const asyncHandler = (fn) => (req, res, next) =>
+  Promise.resolve(fn(req, res, next)).catch(next);
+
+const createHttpError = (statusCode, message) => {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+};
+
+const assertValidObjectId = (id, label = 'ID') => {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw createHttpError(400, `Invalid ${label}`);
+  }
+};
+
+// Multer in-memory upload parser (50 MB max hard cap)
+const uploadSingleFile = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_UPLOAD_BYTES,
+    files: 1,
+  },
+}).single('file');
+
+const assertUploadTargetAllowed = async (myId, { receiverId, groupId }) => {
+  if (receiverId && groupId) {
+    throw createHttpError(400, 'Provide either receiverId or groupId, not both');
+  }
+  if (!receiverId && !groupId) {
+    throw createHttpError(400, 'receiverId or groupId is required');
+  }
+
+  if (groupId) {
+    assertValidObjectId(groupId, 'group ID');
+    await assertGroupMember(groupId, myId);
+    return;
+  }
+
+  assertValidObjectId(receiverId, 'receiver ID');
+  if (receiverId.toString() === myId.toString()) {
+    throw createHttpError(400, 'Cannot upload a file to yourself');
+  }
+
+  const receiverExists = await User.exists({ _id: receiverId });
+  if (!receiverExists) {
+    throw createHttpError(404, 'Recipient user not found');
+  }
+
+  await assertCanChat(myId, receiverId);
+};
+
+// All /api routes below require a valid JWT cookie
+router.use(protect);
+
+// Mount group chat routes under /api/groups
+router.use('/groups', groupRoutes);
+
+// @route   GET /api/me
+// @desc    Returns the currently authenticated user's profile
+router.get('/me', (req, res) => {
+  res.status(200).json({
+    success: true,
+    user: req.user,
+  });
+});
+
+// @route   GET /api/users?search=
+// @desc    Searches registered users excluding myself and anyone blocked either way,
+//          annotated with connection state ("none" | "outgoing_pending" | "incoming_pending" | "accepted")
+router.get(
+  '/users',
+  asyncHandler(async (req, res) => {
+    const myId = req.user._id.toString();
+    const searchQuery =
+      typeof req.query.search === 'string' ? req.query.search.trim() : '';
+
+    // Exclude myself, users I blocked, and users who blocked me
+    const blockedIds = await getBlockedUserIdsFor(req.user._id);
+    const excludedObjectIds = [
+      req.user._id,
+      ...blockedIds.map((id) => new mongoose.Types.ObjectId(id)),
+    ];
+
+    const filter = { _id: { $nin: excludedObjectIds } };
+
+    if (searchQuery) {
+      // Escape special regex characters to prevent malformed regex or ReDoS
+      const escapedSearch = searchQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      filter.name = { $regex: escapedSearch, $options: 'i' };
+    }
+
+    const users = await User.find(filter)
+      .select('name email avatar createdAt')
+      .sort({ name: 1 })
+      .lean();
+
+    if (users.length === 0) {
+      return res.status(200).json({ success: true, users: [] });
+    }
+
+    const userIds = users.map((u) => u._id);
+    const connections = await Connection.find({
+      $or: [
+        { requester: req.user._id, recipient: { $in: userIds } },
+        { recipient: req.user._id, requester: { $in: userIds } },
+      ],
+    }).lean();
+
+    const connectionByPartner = new Map();
+    connections.forEach((conn) => {
+      const reqId = conn.requester.toString();
+      const recId = conn.recipient.toString();
+      const partnerId = reqId === myId ? recId : reqId;
+      connectionByPartner.set(partnerId, conn);
+    });
+
+    const enrichedUsers = users.map((u) => {
+      const conn = connectionByPartner.get(u._id.toString());
+      let relationship = 'none';
+      let requestId = null;
+
+      if (conn) {
+        if (conn.status === 'accepted') {
+          relationship = 'accepted';
+          requestId = conn._id;
+        } else if (conn.status === 'pending') {
+          relationship =
+            conn.requester.toString() === myId
+              ? 'outgoing_pending'
+              : 'incoming_pending';
+          requestId = conn._id;
+        }
+      }
+
+      return {
+        ...u,
+        relationship,
+        requestId,
+      };
+    });
+
+    res.status(200).json({
+      success: true,
+      users: enrichedUsers,
+    });
+  })
+);
+
+// @route   GET /api/contacts
+// @desc    Lists only accepted contacts for the sidebar chat list
+router.get(
+  '/contacts',
+  asyncHandler(async (req, res) => {
+    const myId = req.user._id.toString();
+    const blockedSet = new Set(await getBlockedUserIdsFor(req.user._id));
+
+    const acceptedConnections = await Connection.find({
+      status: 'accepted',
+      $or: [{ requester: req.user._id }, { recipient: req.user._id }],
+    })
+      .populate('requester', 'name email avatar createdAt')
+      .populate('recipient', 'name email avatar createdAt')
+      .lean();
+
+    const contacts = acceptedConnections
+      .map((conn) => {
+        const partner =
+          conn.requester?._id?.toString() === myId ? conn.recipient : conn.requester;
+        if (!partner || blockedSet.has(partner._id.toString())) {
+          return null;
+        }
+        return {
+          ...partner,
+          connectionId: conn._id,
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    res.status(200).json({
+      success: true,
+      contacts,
+    });
+  })
+);
+
+// @route   GET /api/requests/incoming
+// @desc    Lists pending connection requests sent to the current user
+router.get(
+  '/requests/incoming',
+  asyncHandler(async (req, res) => {
+    const blockedSet = new Set(await getBlockedUserIdsFor(req.user._id));
+
+    const requests = await Connection.find({
+      recipient: req.user._id,
+      status: 'pending',
+    })
+      .populate('requester', 'name email avatar createdAt')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const visibleRequests = requests.filter(
+      (r) => r.requester && !blockedSet.has(r.requester._id.toString())
+    );
+
+    res.status(200).json({
+      success: true,
+      requests: visibleRequests,
+    });
+  })
+);
+
+// @route   GET /api/requests/outgoing
+// @desc    Lists pending connection requests sent by the current user
+router.get(
+  '/requests/outgoing',
+  asyncHandler(async (req, res) => {
+    const blockedSet = new Set(await getBlockedUserIdsFor(req.user._id));
+
+    const requests = await Connection.find({
+      requester: req.user._id,
+      status: 'pending',
+    })
+      .populate('recipient', 'name email avatar createdAt')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const visibleRequests = requests.filter(
+      (r) => r.recipient && !blockedSet.has(r.recipient._id.toString())
+    );
+
+    res.status(200).json({
+      success: true,
+      requests: visibleRequests,
+    });
+  })
+);
+
+// @route   POST /api/requests/:userId
+// @desc    Sends a connection request to :userId (auto-accepts if mutual pending request exists)
+router.post(
+  '/requests/:userId',
+  asyncHandler(async (req, res) => {
+    const targetId = req.params.userId;
+    const myId = req.user._id.toString();
+
+    assertValidObjectId(targetId, 'user ID');
+
+    if (targetId === myId) {
+      throw createHttpError(400, 'You cannot send a connection request to yourself');
+    }
+
+    const targetExists = await User.exists({ _id: targetId });
+    if (!targetExists) {
+      throw createHttpError(404, 'User not found');
+    }
+
+    const block = await getBlockBetween(myId, targetId);
+    if (block) {
+      if (block.blocker.toString() === targetId) {
+        throw createHttpError(403, 'Cannot send request: you are blocked by this user');
+      }
+      throw createHttpError(403, 'Unblock this user before sending a connection request');
+    }
+
+    const pairKey = Connection.buildPairKey(myId, targetId);
+    const io = req.app.get('io');
+
+    // Helper to auto-accept when the other user already sent a pending request to me
+    const acceptExistingMutualRequest = async (existingConn) => {
+      existingConn.status = 'accepted';
+      await existingConn.save();
+
+      const populated = await Connection.findById(existingConn._id)
+        .populate('requester', 'name email avatar createdAt')
+        .populate('recipient', 'name email avatar createdAt')
+        .lean();
+
+      if (io) {
+        io.to(targetId).emit('request:accepted', {
+          request: populated,
+          contact: populated.recipient,
+        });
+        io.to(myId).emit('request:accepted', {
+          request: populated,
+          contact: populated.requester,
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        autoAccepted: true,
+        request: populated,
+      });
+    };
+
+    let connection = await Connection.findOne({ pairKey });
+
+    if (connection) {
+      if (connection.status === 'accepted') {
+        throw createHttpError(409, 'You are already connected with this user');
+      }
+
+      if (connection.status === 'pending') {
+        if (connection.requester.toString() === myId) {
+          throw createHttpError(409, 'Connection request already sent');
+        }
+        // Simultaneous / mutual request: target already requested me -> accept both
+        return acceptExistingMutualRequest(connection);
+      }
+
+      // Previously rejected -> allow sending a fresh request
+      connection.requester = req.user._id;
+      connection.recipient = targetId;
+      connection.status = 'pending';
+      connection.createdAt = new Date();
+      await connection.save();
+    } else {
+      try {
+        connection = await Connection.create({
+          requester: req.user._id,
+          recipient: targetId,
+          status: 'pending',
+          pairKey,
+        });
+      } catch (err) {
+        // Handle true concurrent double-request race condition via unique pairKey index
+        if (err.code === 11000) {
+          const raced = await Connection.findOne({ pairKey });
+          if (raced && raced.status === 'pending' && raced.requester.toString() === targetId) {
+            return acceptExistingMutualRequest(raced);
+          }
+          throw createHttpError(409, 'Connection request already exists');
+        }
+        throw err;
+      }
+    }
+
+    const populated = await Connection.findById(connection._id)
+      .populate('requester', 'name email avatar createdAt')
+      .populate('recipient', 'name email avatar createdAt')
+      .lean();
+
+    if (io) {
+      io.to(targetId).emit('request:received', { request: populated });
+    }
+
+    res.status(201).json({
+      success: true,
+      request: populated,
+    });
+  })
+);
+
+// @route   PATCH /api/requests/:id/accept
+// @desc    Accepts a pending connection request (recipient only)
+router.patch(
+  '/requests/:id/accept',
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const myId = req.user._id.toString();
+
+    assertValidObjectId(id, 'request ID');
+
+    const connection = await Connection.findById(id);
+    if (!connection) {
+      throw createHttpError(404, 'Connection request not found');
+    }
+
+    if (connection.recipient.toString() !== myId) {
+      throw createHttpError(403, 'Only the recipient can accept this request');
+    }
+
+    if (connection.status !== 'pending') {
+      throw createHttpError(400, `Request is already ${connection.status}`);
+    }
+
+    const requesterId = connection.requester.toString();
+    const block = await getBlockBetween(myId, requesterId);
+    if (block) {
+      throw createHttpError(403, 'Cannot accept request while a block exists');
+    }
+
+    connection.status = 'accepted';
+    await connection.save();
+
+    const populated = await Connection.findById(connection._id)
+      .populate('requester', 'name email avatar createdAt')
+      .populate('recipient', 'name email avatar createdAt')
+      .lean();
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to(requesterId).emit('request:accepted', {
+        request: populated,
+        contact: populated.recipient,
+      });
+      io.to(myId).emit('request:accepted', {
+        request: populated,
+        contact: populated.requester,
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      request: populated,
+    });
+  })
+);
+
+// @route   PATCH /api/requests/:id/reject
+// @desc    Rejects a pending connection request (recipient only)
+router.patch(
+  '/requests/:id/reject',
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const myId = req.user._id.toString();
+
+    assertValidObjectId(id, 'request ID');
+
+    const connection = await Connection.findById(id);
+    if (!connection) {
+      throw createHttpError(404, 'Connection request not found');
+    }
+
+    if (connection.recipient.toString() !== myId) {
+      throw createHttpError(403, 'Only the recipient can reject this request');
+    }
+
+    if (connection.status !== 'pending') {
+      throw createHttpError(400, `Request is already ${connection.status}`);
+    }
+
+    connection.status = 'rejected';
+    await connection.save();
+
+    const requesterId = connection.requester.toString();
+    const io = req.app.get('io');
+    if (io) {
+      const payload = {
+        requestId: id,
+        requesterId,
+        recipientId: myId,
+        byUserId: myId,
+      };
+      io.to(requesterId).emit('request:rejected', payload);
+      io.to(myId).emit('request:rejected', payload);
+    }
+
+    res.status(200).json({
+      success: true,
+      request: connection,
+    });
+  })
+);
+
+// @route   DELETE /api/requests/:id
+// @desc    Cancels a pending connection request sent by the current user
+router.delete(
+  '/requests/:id',
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const myId = req.user._id.toString();
+
+    assertValidObjectId(id, 'request ID');
+
+    const connection = await Connection.findById(id);
+    if (!connection) {
+      throw createHttpError(404, 'Connection request not found');
+    }
+
+    if (connection.requester.toString() !== myId) {
+      throw createHttpError(403, 'Only the sender can cancel this request');
+    }
+
+    if (connection.status !== 'pending') {
+      throw createHttpError(400, 'Only pending requests can be cancelled');
+    }
+
+    const recipientId = connection.recipient.toString();
+    await Connection.deleteOne({ _id: id });
+
+    const io = req.app.get('io');
+    if (io) {
+      const payload = {
+        requestId: id,
+        requesterId: myId,
+        recipientId,
+      };
+      io.to(recipientId).emit('request:cancelled', payload);
+      io.to(myId).emit('request:cancelled', payload);
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Connection request cancelled',
+    });
+  })
+);
+
+// @route   GET /api/blocks
+// @desc    Lists all users blocked by the current user
+router.get(
+  '/blocks',
+  asyncHandler(async (req, res) => {
+    const blocks = await Block.find({ blocker: req.user._id })
+      .populate('blocked', 'name email avatar createdAt')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      blocks,
+    });
+  })
+);
+
+// @route   POST /api/blocks/:userId
+// @desc    Blocks :userId and removes any existing connection between the two users
+router.post(
+  '/blocks/:userId',
+  asyncHandler(async (req, res) => {
+    const targetId = req.params.userId;
+    const myId = req.user._id.toString();
+
+    assertValidObjectId(targetId, 'user ID');
+
+    if (targetId === myId) {
+      throw createHttpError(400, 'You cannot block yourself');
+    }
+
+    const targetExists = await User.exists({ _id: targetId });
+    if (!targetExists) {
+      throw createHttpError(404, 'User not found');
+    }
+
+    await Block.findOneAndUpdate(
+      { blocker: req.user._id, blocked: targetId },
+      { $setOnInsert: { blocker: req.user._id, blocked: targetId } },
+      { upsert: true, new: true }
+    );
+
+    // Remove any connection (pending, accepted, or rejected) in either direction
+    await Connection.deleteOne({
+      pairKey: Connection.buildPairKey(myId, targetId),
+    });
+
+    const io = req.app.get('io');
+    if (io) {
+      const payload = { byUserId: myId, blockedUserId: targetId };
+      io.to(targetId).emit('user:blocked', payload);
+      io.to(myId).emit('user:blocked', payload);
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'User blocked successfully',
+    });
+  })
+);
+
+// @route   DELETE /api/blocks/:userId
+// @desc    Unblocks :userId
+router.delete(
+  '/blocks/:userId',
+  asyncHandler(async (req, res) => {
+    const targetId = req.params.userId;
+    const myId = req.user._id.toString();
+
+    assertValidObjectId(targetId, 'user ID');
+
+    const deleted = await Block.findOneAndDelete({
+      blocker: req.user._id,
+      blocked: targetId,
+    });
+
+    if (!deleted) {
+      throw createHttpError(404, 'User is not in your blocked list');
+    }
+
+    const io = req.app.get('io');
+    if (io) {
+      const payload = { byUserId: myId, unblockedUserId: targetId };
+      io.to(targetId).emit('user:unblocked', payload);
+      io.to(myId).emit('user:unblocked', payload);
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'User unblocked successfully',
+    });
+  })
+);
+
+// @route   GET /api/messages/:userId?page=1&limit=30
+// @desc    Loads paginated 1-to-1 chat history (only if accepted and not blocked)
+router.get(
+  '/messages/:userId',
+  asyncHandler(async (req, res) => {
+    const { userId } = req.params;
+
+    assertValidObjectId(userId, 'user ID');
+
+    const partnerExists = await User.exists({ _id: userId });
+    if (!partnerExists) {
+      throw createHttpError(404, 'User not found');
+    }
+
+    // Enforce accepted connection & no blocks either way (throws 403 otherwise)
+    await assertCanChat(req.user._id, userId);
+
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 30));
+    const skip = (page - 1) * limit;
+
+    const filter = {
+      $or: [
+        { sender: req.user._id, receiver: userId },
+        { sender: userId, receiver: req.user._id },
+      ],
+    };
+
+    // Fetch newest messages first for pagination (page=1 gives the latest messages),
+    // then reverse so the frontend receives them in chronological (oldest -> newest) order.
+    const [totalMessages, messagesDesc] = await Promise.all([
+      Message.countDocuments(filter),
+      Message.find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+    ]);
+
+    const totalPages = Math.ceil(totalMessages / limit) || 1;
+    const hasMore = skip + messagesDesc.length < totalMessages;
+
+    res.status(200).json({
+      success: true,
+      messages: messagesDesc.reverse(),
+      pagination: {
+        page,
+        limit,
+        totalMessages,
+        totalPages,
+        hasMore,
+      },
+    });
+  })
+);
+
+// @route   PATCH /api/messages/seen/:userId
+// @desc    Marks unseen messages from :userId as seen (only if accepted and not blocked)
+router.patch(
+  '/messages/seen/:userId',
+  asyncHandler(async (req, res) => {
+    const { userId } = req.params;
+
+    assertValidObjectId(userId, 'user ID');
+    await assertCanChat(req.user._id, userId);
+
+    const result = await Message.updateMany(
+      {
+        sender: userId,
+        receiver: req.user._id,
+        seen: false,
+      },
+      { $set: { seen: true } }
+    );
+
+    // Notify the sender in real time via Socket.io so their checkmarks update
+    if (result.modifiedCount > 0) {
+      const io = req.app.get('io');
+      if (io) {
+        io.to(userId).emit('message:seen', {
+          byUserId: req.user._id.toString(),
+        });
+      }
+    }
+
+    res.status(200).json({
+      success: true,
+      modifiedCount: result.modifiedCount,
+    });
+  })
+);
+
+// @route   POST /api/upload?receiverId=
+// @desc    Validates file MIME/size/permissions and performs signed upload to Cloudinary
+router.post(
+  '/upload',
+  asyncHandler(async (req, res, next) => {
+    // Reject unauthorized/blocked uploads BEFORE multer buffers bytes into memory
+    if (req.query.receiverId) {
+      await assertUploadReceiverAllowed(req.user._id, req.query.receiverId);
+    }
+    next();
+  }),
+  uploadSingleFile,
+  asyncHandler(async (req, res) => {
+    if (!isCloudinaryConfigured()) {
+      throw createHttpError(
+        500,
+        'Cloudinary is not configured on the server (.env missing CLOUDINARY_* keys)'
+      );
+    }
+
+    const receiverId = req.query.receiverId || req.body?.receiverId;
+    if (!req.query.receiverId) {
+      await assertUploadReceiverAllowed(req.user._id, receiverId);
+    }
+
+    const { category, resourceType, sanitizedName, mimeType, size } =
+      validateUploadedFile(req.file);
+
+    const stem = path.parse(sanitizedName).name;
+    const publicId =
+      resourceType === 'raw'
+        ? `${Date.now()}-${sanitizedName}`
+        : `${Date.now()}-${stem}`;
+
+    const uploaded = await uploadBufferToCloudinary(req.file.buffer, {
+      resource_type: resourceType,
+      public_id: publicId,
+    });
+
+    res.status(201).json({
+      success: true,
+      type: category,
+      file: {
+        url: uploaded.secure_url,
+        publicId: uploaded.public_id,
+        name: sanitizedName,
+        size,
+        mimeType,
+      },
+    });
+  })
+);
+
+module.exports = router;

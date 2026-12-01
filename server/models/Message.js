@@ -1,0 +1,83 @@
+const mongoose = require('mongoose');
+
+const fileMetadataSchema = new mongoose.Schema(
+  {
+    url: { type: String, default: '' },
+    publicId: { type: String, default: '' },
+    name: { type: String, default: '' },
+    size: { type: Number, default: 0 },
+    mimeType: { type: String, default: '' },
+  },
+  { _id: false }
+);
+
+const messageSchema = new mongoose.Schema({
+  sender: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    required: true,
+  },
+  // Either receiver (1-to-1) OR group (group chat) must be set, never both
+  receiver: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: undefined,
+  },
+  group: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Group',
+    default: undefined,
+  },
+  type: {
+    type: String,
+    enum: ['text', 'image', 'video', 'document', 'system'],
+    default: 'text',
+  },
+  text: {
+    type: String,
+    default: '',
+    trim: true,
+    maxlength: 4000,
+  },
+  file: {
+    type: fileMetadataSchema,
+    default: undefined,
+  },
+  seen: {
+    type: Boolean,
+    default: false,
+  },
+  createdAt: {
+    type: Date,
+    default: Date.now,
+  },
+});
+
+// Enforce (receiver XOR group) and valid content for the message type
+messageSchema.pre('validate', function validateMessage(next) {
+  const hasReceiver = Boolean(this.receiver);
+  const hasGroup = Boolean(this.group);
+
+  if (hasReceiver === hasGroup) {
+    return next(
+      new Error('Message must target either a receiver or a group, never both or neither')
+    );
+  }
+
+  if (this.type === 'text' || this.type === 'system') {
+    if (!this.text || !this.text.trim()) {
+      return next(new Error(`Message text is required for ${this.type} messages`));
+    }
+  } else if (!this.file || !this.file.url || !this.file.publicId) {
+    return next(new Error('File metadata (url, publicId) is required for media messages'));
+  }
+
+  return next();
+});
+
+// Indexes for 1-to-1 chats and group chats
+messageSchema.index({ sender: 1, receiver: 1, createdAt: 1 });
+messageSchema.index({ receiver: 1, sender: 1, seen: 1 });
+messageSchema.index({ group: 1, createdAt: -1, _id: -1 });
+
+module.exports = mongoose.model('Message', messageSchema);
