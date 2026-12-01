@@ -20,7 +20,7 @@ const safeEqual = (a, b) => {
 };
 
 /**
- * Custom Passport OAuth2 state store using an HMAC-signed token + sameSite:'lax' cookie.
+ * Custom Passport OAuth2 state store using an HMAC-signed token + secure state cookie.
  * Works reliably behind Render's proxy and across restarts without MemoryStore loss.
  */
 const oauthStateStore = {
@@ -33,12 +33,12 @@ const oauthStateStore = {
 
       const isProduction = process.env.NODE_ENV === 'production';
 
-      // sameSite: 'lax' ensures the browser ALWAYS sends this cookie on Google's top-level redirect
+      // Lax works locally; production uses None for the cross-site Google callback.
       if (req.res) {
         req.res.cookie(STATE_COOKIE_NAME, nonce, {
           httpOnly: true,
           secure: isProduction,
-          sameSite: 'lax',
+          sameSite: isProduction ? 'none' : 'lax',
           path: '/',
           maxAge: STATE_TTL_MS,
         });
@@ -88,7 +88,7 @@ const oauthStateStore = {
         req.res.clearCookie(STATE_COOKIE_NAME, {
           httpOnly: true,
           secure: process.env.NODE_ENV === 'production',
-          sameSite: 'lax',
+          sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
           path: '/',
         });
       }

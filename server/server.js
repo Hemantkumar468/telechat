@@ -77,8 +77,8 @@ app.use(
     cookie: {
       httpOnly: true,
       secure: isProduction,
-      // Same-origin via Netlify proxy in production, so 'lax' works reliably on mobile browsers
-      sameSite: 'lax',
+      // OAuth state/session cookies must survive the cross-site Google callback in production.
+      sameSite: isProduction ? 'none' : 'lax',
       maxAge: 10 * 60 * 1000, // 10 minutes
     },
   })
