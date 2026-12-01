@@ -17,8 +17,8 @@ const getTokenCookieOptions = () => {
   return {
     httpOnly: true, // Prevents JavaScript (XSS) from reading the JWT
     secure: isProduction, // Must be true over HTTPS in production
-    // 'none' allows cross-domain cookies in production; 'lax' works on localhost
-    sameSite: isProduction ? process.env.COOKIE_SAMESITE || 'none' : 'lax',
+    // Same-origin Netlify proxy avoids third-party cookie blocking on iPhone Safari / Android Chrome
+    sameSite: 'lax',
     path: '/',
   };
 };
@@ -90,7 +90,7 @@ router.get(
           path: '/',
           httpOnly: true,
           secure: isProduction,
-          sameSite: isProduction ? 'none' : 'lax',
+          sameSite: 'lax',
         });
         res.redirect(`${getClientUrl()}/chat`);
       });

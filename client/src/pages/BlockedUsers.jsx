@@ -5,7 +5,6 @@ import { useToast } from '../context/ToastContext';
 import { apiFetch } from '../utils/api';
 import { getFriendlyErrorMessage } from '../utils/errorMessages';
 import Avatar from '../components/Avatar';
-import FormError from '../components/FormError';
 import FullPageError from '../components/FullPageError';
 
 const BlockedUsers = () => {
@@ -16,12 +15,10 @@ const BlockedUsers = () => {
   const [blocks, setBlocks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
-  const [actionError, setActionError] = useState('');
   const [unblockingId, setUnblockingId] = useState(null);
 
   const loadBlocks = useCallback(async () => {
     setLoadError('');
-    setActionError('');
     try {
       const data = await apiFetch('/api/blocks');
       setBlocks(data.blocks || []);
@@ -58,7 +55,6 @@ const BlockedUsers = () => {
   const handleUnblock = async (userId) => {
     if (unblockingId) return;
     setUnblockingId(userId);
-    setActionError('');
 
     try {
       await apiFetch(`/api/blocks/${userId}`, { method: 'DELETE' });
@@ -69,7 +65,6 @@ const BlockedUsers = () => {
         err,
         'Could not unblock this person. Please try again.'
       );
-      setActionError(msg);
       showToast(msg, { type: 'error' });
     } finally {
       setUnblockingId(null);
@@ -99,8 +94,6 @@ const BlockedUsers = () => {
         <p className="auth-subtitle" style={{ marginBottom: '1rem' }}>
           Blocked users cannot search for you, send connection requests, or message you.
         </p>
-
-        <FormError message={actionError} />
 
         <div className="blocked-list">
           {loading ? (

@@ -1,6 +1,7 @@
 import React from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import Logo from './Logo';
 
 /**
  * Wraps private pages (/ and /profile).
@@ -11,9 +12,10 @@ const ProtectedRoute = ({ children }) => {
 
   if (loading) {
     return (
-      <div className="screen-center">
-        <div className="spinner" />
-        <p style={{ color: '#7f91a4', fontSize: '0.9rem' }}>Checking session...</p>
+      <div className="screen-center loading-screen">
+        <Logo size="lg" variant="full" layout="stacked" className="loading-screen-logo" />
+        <div className="spinner" aria-hidden="true" />
+        <p className="loading-screen-text">Checking session...</p>
       </div>
     );
   }

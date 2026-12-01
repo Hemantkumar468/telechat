@@ -2,6 +2,7 @@ import React from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
 import Avatar from './Avatar';
+import Logo from './Logo';
 import { FRIENDLY_MESSAGES } from '../utils/errorMessages';
 import { SETTINGS_COPY } from '../utils/settingsCopy';
 
@@ -18,8 +19,6 @@ const Sidebar = ({
   outgoingRequests,
   loadingRequests,
   busyActionId,
-  actionError,
-  onClearActionError,
   selectedUser,
   onSelectUser,
   onSendRequest,
@@ -84,6 +83,11 @@ const Sidebar = ({
 
   return (
     <aside className="sidebar">
+      {/* Desktop sidebar brand strip */}
+      <div className="sidebar-brand-bar">
+        <Logo size="sm" variant="full" />
+      </div>
+
       {/* Logged-in user header */}
       <div className="sidebar-header">
         <div className="sidebar-me">
@@ -154,20 +158,6 @@ const Sidebar = ({
           )}
         </button>
       </nav>
-
-      {actionError && (
-        <div className="sidebar-error" role="alert">
-          <span className="sidebar-error-text">{actionError}</span>
-          <button
-            type="button"
-            className="sidebar-error-close"
-            onClick={onClearActionError}
-            aria-label="Dismiss error"
-          >
-            &times;
-          </button>
-        </div>
-      )}
 
       {/* Tab 1: Accepted Contacts Only */}
       {activeTab === 'chats' && (

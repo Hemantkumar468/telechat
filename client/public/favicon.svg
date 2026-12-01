@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
+  <defs>
+    <linearGradient id="fav-grad" x1="4" y1="3" x2="28" y2="29" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2AABEE" />
+      <stop offset="100%" stop-color="#1976D2" />
+    </linearGradient>
+  </defs>
+
+  <!-- Simplified speech bubble optimized for 16px legibility -->
+  <path
+    d="M16 2.5C7.99 2.5 1.5 8.43 1.5 15.75c0 3.04 1.12 5.84 3 8.08-.31 2.25-1.21 4.29-2.19 5.75-.32.48.12 1.12.69.95 2.71-.81 5.47-2.09 7.15-3.1 1.82.97 3.79 1.57 5.85 1.57 8.01 0 14.5-5.93 14.5-13.25C30.5 8.43 24.01 2.5 16 2.5Z"
+    fill="url(#fav-grad)"
+  />
+
+  <!-- High-contrast bold T -->
+  <rect x="8.5" y="9.5" width="15" height="3.8" rx="1.9" fill="#FFFFFF" />
+  <rect x="14.1" y="9.5" width="3.8" height="13" rx="1.9" fill="#FFFFFF" />
+</svg>

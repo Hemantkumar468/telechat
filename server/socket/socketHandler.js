@@ -126,12 +126,22 @@ const sendFilteredOnlineList = async (socket, viewerId) => {
  * Registers Socket.io authentication middleware and real-time chat events.
  */
 const initializeSocket = (io) => {
-  // 1. Authenticate every Socket.io handshake using the httpOnly JWT cookie
+  // 1. Authenticate every Socket.io handshake using a short-lived socket token (or httpOnly cookie fallback)
   io.use(async (socket, next) => {
     try {
-      const rawCookie = socket.handshake.headers.cookie || '';
-      const cookies = cookie.parse(rawCookie);
-      const user = await verifyTokenAndGetUser(cookies.token);
+      const authToken =
+        typeof socket.handshake.auth?.token === 'string'
+          ? socket.handshake.auth.token.trim()
+          : '';
+
+      let user;
+      if (authToken) {
+        user = await verifyTokenAndGetUser(authToken, { expectedPurpose: 'socket' });
+      } else {
+        const rawCookie = socket.handshake.headers.cookie || '';
+        const cookies = cookie.parse(rawCookie);
+        user = await verifyTokenAndGetUser(cookies.token);
+      }
 
       // Attach verified user details from the database (never trust client input)
       socket.user = user;
@@ -178,13 +188,13 @@ const initializeSocket = (io) => {
     sendFilteredOnlineList(socket, userId);
 
     if (isFirstConnection) {
-      User.updateOne({ _id: userId }, { $set: { lastSeen: new Date() } }).catch(() => {});
+      User.updateOne({ _id: userId }, { $set: { lastSeen: new Date() } }).catch(() => { });
       syncUserPresence(io, userId);
     }
 
     // 3. Real-time 1-to-1 messaging ("message:send" -> save to DB -> "message:receive")
     socket.on('message:send', async (payload, callback) => {
-      const ack = typeof callback === 'function' ? callback : () => {};
+      const ack = typeof callback === 'function' ? callback : () => { };
       try {
         if (!payload || typeof payload !== 'object') {
           return sendSocketError(
@@ -272,7 +282,7 @@ const initializeSocket = (io) => {
 
     // 4. Real-time Group messaging ("group:message:send" -> save to DB -> "group:message:receive")
     socket.on('group:message:send', async (payload, callback) => {
-      const ack = typeof callback === 'function' ? callback : () => {};
+      const ack = typeof callback === 'function' ? callback : () => { };
       try {
         if (!payload || typeof payload !== 'object') {
           return sendSocketError(
@@ -389,7 +399,7 @@ const initializeSocket = (io) => {
 
     // 7. Real-time "seen" receipts when a user views incoming 1-to-1 messages
     socket.on('message:seen', async (payload, callback) => {
-      const ack = typeof callback === 'function' ? callback : () => {};
+      const ack = typeof callback === 'function' ? callback : () => { };
       try {
         const senderId = payload?.senderId;
         if (!isValidTargetUserId(senderId, userId)) {
@@ -446,13 +456,20 @@ const initializeSocket = (io) => {
       // Only emit "user:offline" and update lastSeen when the last active tab disconnects
       if (userSockets.size === 0) {
         onlineUsers.delete(userId);
-        User.updateOne({ _id: userId }, { $set: { lastSeen: new Date() } }).catch(() => {});
+        User.updateOne({ _id: userId }, { $set: { lastSeen: new Date() } }).catch(() => { });
         syncUserPresence(io, userId);
       }
     });
   });
 };
 
+const isUserOnline = (targetUserId) => {
+  if (!targetUserId) return false;
+  const sockets = onlineUsers.get(targetUserId.toString());
+  return Boolean(sockets && sockets.size > 0);
+};
+
 initializeSocket.syncUserPresence = syncUserPresence;
+initializeSocket.isUserOnline = isUserOnline;
 
 module.exports = initializeSocket;

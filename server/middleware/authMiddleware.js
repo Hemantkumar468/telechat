@@ -6,7 +6,7 @@ const { AppError, ERROR_CODES } = require('../utils/AppError');
  * Shared helper used by both Express routes and Socket.io handshake middleware.
  * Verifies a JWT string and loads the corresponding User document from MongoDB.
  */
-const verifyTokenAndGetUser = async (token) => {
+const verifyTokenAndGetUser = async (token, { expectedPurpose = null } = {}) => {
   if (!token) {
     throw new AppError(
       'Please sign in to continue.',
@@ -19,6 +19,23 @@ const verifyTokenAndGetUser = async (token) => {
   try {
     decoded = jwt.verify(token, process.env.JWT_SECRET);
   } catch (jwtError) {
+    throw new AppError(
+      'Your session has ended. Please sign in again.',
+      401,
+      ERROR_CODES.AUTH_REQUIRED
+    );
+  }
+
+  // Enforce purpose separation so short-lived socket tokens cannot access HTTP routes
+  if (expectedPurpose) {
+    if (decoded.purpose !== expectedPurpose) {
+      throw new AppError(
+        'Your session has ended. Please sign in again.',
+        401,
+        ERROR_CODES.AUTH_REQUIRED
+      );
+    }
+  } else if (decoded.purpose) {
     throw new AppError(
       'Your session has ended. Please sign in again.',
       401,

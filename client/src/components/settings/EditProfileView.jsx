@@ -14,7 +14,6 @@ const EditProfileView = ({ user, onUserUpdated, onToast }) => {
   const [bio, setBio] = useState(initialBio);
 
   const [usernameStatus, setUsernameStatus] = useState('idle'); // idle | invalid | checking | available | taken | error
-  const [submitError, setSubmitError] = useState('');
   const [saving, setSaving] = useState(false);
 
   const nameInputRef = useRef(null);
@@ -100,7 +99,6 @@ const EditProfileView = ({ user, onUserUpdated, onToast }) => {
     event.preventDefault();
     if (!canSave) return;
 
-    setSubmitError('');
     setSaving(true);
 
     const payload = {};
@@ -126,7 +124,6 @@ const EditProfileView = ({ user, onUserUpdated, onToast }) => {
         error,
         SETTINGS_COPY.editProfile.saveFailed
       );
-      setSubmitError(friendly);
       onToast(friendly, { type: 'error' });
     } finally {
       setSaving(false);
@@ -135,7 +132,6 @@ const EditProfileView = ({ user, onUserUpdated, onToast }) => {
 
   return (
     <form className="settings-subform" onSubmit={handleSubmit} noValidate>
-      <FormError message={submitError} />
 
       <div className="settings-field">
         <label htmlFor="settings-name-input" className="settings-field-label">
@@ -149,7 +145,6 @@ const EditProfileView = ({ user, onUserUpdated, onToast }) => {
           value={name}
           onChange={(e) => {
             setName(e.target.value);
-            if (submitError) setSubmitError('');
           }}
           placeholder={SETTINGS_COPY.editProfile.namePlaceholder}
           maxLength={50}
@@ -173,7 +168,6 @@ const EditProfileView = ({ user, onUserUpdated, onToast }) => {
             value={username}
             onChange={(e) => {
               setUsername(e.target.value.toLowerCase().replace(/\s+/g, ''));
-              if (submitError) setSubmitError('');
             }}
             placeholder={SETTINGS_COPY.editProfile.usernamePlaceholder}
             maxLength={20}
@@ -220,7 +214,6 @@ const EditProfileView = ({ user, onUserUpdated, onToast }) => {
           value={bio}
           onChange={(e) => {
             setBio(e.target.value);
-            if (submitError) setSubmitError('');
           }}
           placeholder={SETTINGS_COPY.editProfile.bioPlaceholder}
           maxLength={150}

@@ -38,7 +38,6 @@ const ChatPage = () => {
   const [loadingRequests, setLoadingRequests] = useState(true);
 
   const [busyActionId, setBusyActionId] = useState(null);
-  const [actionError, setActionError] = useState('');
 
   const [selectedUser, setSelectedUser] = useState(null);
   // Maps userId -> hint string when a chat becomes blocked while open
@@ -46,11 +45,16 @@ const ChatPage = () => {
 
   const [typingUsers, setTypingUsers] = useState({});
   const [unreadCounts, setUnreadCounts] = useState({});
+  const [blurredUnreadCount, setBlurredUnreadCount] = useState(0);
+  const [suppressUnreadTitle, setSuppressUnreadTitle] = useState(false);
 
   const typingTimersRef = useRef({});
   const selectedUserIdRef = useRef(null);
   const searchQueryRef = useRef('');
   const activeTabRef = useRef('chats');
+  const isTabFocusedRef = useRef(
+    typeof document !== 'undefined' ? !document.hidden && document.hasFocus() : true
+  );
 
   useEffect(() => {
     selectedUserIdRef.current = selectedUser?._id || null;
@@ -63,6 +67,58 @@ const ChatPage = () => {
   useEffect(() => {
     activeTabRef.current = activeTab;
   }, [activeTab]);
+
+  // Keep track of tab focus so unread title count clears when the user returns to this tab
+  useEffect(() => {
+    const syncFocusState = () => {
+      const focused = !document.hidden && document.hasFocus();
+      isTabFocusedRef.current = focused;
+      if (focused) {
+        setBlurredUnreadCount(0);
+        setSuppressUnreadTitle(true);
+      }
+    };
+
+    window.addEventListener('focus', syncFocusState);
+    window.addEventListener('blur', syncFocusState);
+    document.addEventListener('visibilitychange', syncFocusState);
+
+    return () => {
+      window.removeEventListener('focus', syncFocusState);
+      window.removeEventListener('blur', syncFocusState);
+      document.removeEventListener('visibilitychange', syncFocusState);
+      document.title = 'TeleChat';
+    };
+  }, []);
+
+  const totalSidebarUnread = Object.values(unreadCounts).reduce(
+    (sum, count) => sum + (Number(count) || 0),
+    0
+  );
+
+  // Dynamic browser tab title: unread alert "(3) TeleChat", active contact name, or "TeleChat"
+  useEffect(() => {
+    const activeBadgeCount = suppressUnreadTitle
+      ? 0
+      : Math.max(totalSidebarUnread, blurredUnreadCount);
+
+    if (activeBadgeCount > 0) {
+      document.title = `(${activeBadgeCount}) TeleChat`;
+      return;
+    }
+
+    if (selectedUser?.name) {
+      document.title = `${selectedUser.name} · TeleChat`;
+      return;
+    }
+
+    document.title = 'TeleChat';
+  }, [
+    totalSidebarUnread,
+    blurredUnreadCount,
+    suppressUnreadTitle,
+    selectedUser?.name,
+  ]);
 
   // 1. Load accepted contacts
   const fetchContacts = useCallback(async () => {
@@ -207,11 +263,19 @@ const ChatPage = () => {
     };
 
     const handleIncomingMessage = (msg) => {
-      if (msg.sender !== myId && msg.sender !== selectedUserIdRef.current) {
+      if (msg.sender === myId) return;
+
+      setSuppressUnreadTitle(false);
+
+      if (msg.sender !== selectedUserIdRef.current) {
         setUnreadCounts((prev) => ({
           ...prev,
           [msg.sender]: (prev[msg.sender] || 0) + 1,
         }));
+      }
+
+      if (!isTabFocusedRef.current) {
+        setBlurredUnreadCount((prev) => prev + 1);
       }
     };
 
@@ -355,6 +419,7 @@ const ChatPage = () => {
   // 5. UI Action Handlers
   const handleSelectUser = (targetUser) => {
     setSelectedUser(targetUser);
+    setBlurredUnreadCount(0);
     setUnreadCounts((prev) => {
       if (!prev[targetUser._id]) return prev;
       const next = { ...prev };
@@ -391,9 +456,7 @@ const ChatPage = () => {
         patchSearchUserState(targetUserId, 'outgoing_pending', reqDoc._id);
       }
     } catch (error) {
-      const msg = getFriendlyErrorMessage(error, 'Could not send request. Please try again.');
-      setActionError(msg);
-      showToast(msg, { type: 'error' });
+      showToast(error, { type: 'error', fallback: 'Could not send request. Please try again.' });
       fetchSearchUsers(searchQuery);
     } finally {
       setBusyActionId(null);
@@ -401,7 +464,6 @@ const ChatPage = () => {
   };
 
   const handleAcceptRequest = async (requestId) => {
-    setActionError('');
     setBusyActionId(requestId);
     try {
       const data = await apiFetch(`/api/requests/${requestId}/accept`, {
@@ -420,16 +482,13 @@ const ChatPage = () => {
       }
       showToast('Contact request accepted.', { type: 'success' });
     } catch (error) {
-      const msg = getFriendlyErrorMessage(error, 'Could not accept request. Please try again.');
-      setActionError(msg);
-      showToast(msg, { type: 'error' });
+      showToast(error, { type: 'error', fallback: 'Could not accept request. Please try again.' });
     } finally {
       setBusyActionId(null);
     }
   };
 
   const handleRejectRequest = async (requestId) => {
-    setActionError('');
     setBusyActionId(requestId);
     try {
       const data = await apiFetch(`/api/requests/${requestId}/reject`, {
@@ -441,16 +500,13 @@ const ChatPage = () => {
         patchSearchUserState(requesterId, 'none', null);
       }
     } catch (error) {
-      const msg = getFriendlyErrorMessage(error, 'Could not decline request. Please try again.');
-      setActionError(msg);
-      showToast(msg, { type: 'error' });
+      showToast(error, { type: 'error', fallback: 'Could not decline request. Please try again.' });
     } finally {
       setBusyActionId(null);
     }
   };
 
   const handleCancelRequest = async (requestId, recipientId) => {
-    setActionError('');
     setBusyActionId(requestId);
     try {
       await apiFetch(`/api/requests/${requestId}`, { method: 'DELETE' });
@@ -459,16 +515,13 @@ const ChatPage = () => {
         patchSearchUserState(recipientId, 'none', null);
       }
     } catch (error) {
-      const msg = getFriendlyErrorMessage(error, 'Could not cancel request. Please try again.');
-      setActionError(msg);
-      showToast(msg, { type: 'error' });
+      showToast(error, { type: 'error', fallback: 'Could not cancel request. Please try again.' });
     } finally {
       setBusyActionId(null);
     }
   };
 
   const handleBlockUser = async (targetUserId) => {
-    setActionError('');
     setBusyActionId(targetUserId);
     try {
       await apiFetch(`/api/blocks/${targetUserId}`, { method: 'POST' });
@@ -478,9 +531,7 @@ const ChatPage = () => {
       );
       showToast('User blocked.', { type: 'info' });
     } catch (error) {
-      const msg = getFriendlyErrorMessage(error, 'Could not block this person. Please try again.');
-      setActionError(msg);
-      showToast(msg, { type: 'error' });
+      showToast(error, { type: 'error', fallback: 'Could not block this person. Please try again.' });
     } finally {
       setBusyActionId(null);
     }
@@ -489,6 +540,16 @@ const ChatPage = () => {
   const handleMessageFromSearch = (targetUser) => {
     handleSelectUser(targetUser);
     setActiveTab('chats');
+  };
+
+  const handleUnblockUser = async (targetUserId) => {
+    await apiFetch(`/api/blocks/${targetUserId}`, { method: 'DELETE' });
+    setBlockedChatReasons((prev) => {
+      if (!prev[targetUserId]) return prev;
+      const next = { ...prev };
+      delete next[targetUserId];
+      return next;
+    });
   };
 
   const handleRetryInitialLoad = () => {
@@ -530,8 +591,6 @@ const ChatPage = () => {
         outgoingRequests={outgoingRequests}
         loadingRequests={loadingRequests}
         busyActionId={busyActionId}
-        actionError={actionError}
-        onClearActionError={() => setActionError('')}
         selectedUser={selectedUser}
         onSelectUser={handleSelectUser}
         onSendRequest={handleSendRequest}
@@ -557,6 +616,8 @@ const ChatPage = () => {
         isPartnerTyping={Boolean(selectedUser && typingUsers[selectedUser._id])}
         blockedHint={selectedUser ? blockedChatReasons[selectedUser._id] || '' : ''}
         onBlockUser={handleBlockUser}
+        onUnblockUser={handleUnblockUser}
+        onOpenDirectChat={handleMessageFromSearch}
         otherUnreadCount={otherUnreadCount}
       />
     </div>

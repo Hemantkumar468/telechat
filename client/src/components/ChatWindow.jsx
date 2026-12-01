@@ -19,7 +19,7 @@ import {
 } from '../utils/media';
 import ChatHeader from './ChatHeader';
 import AudioMessagePlayer from './AudioMessagePlayer';
-import FormError from './FormError';
+import { UserProfileSheet, GroupMembersSheet } from './UserProfileSheet';
 import { useToast } from '../context/ToastContext';
 import { FRIENDLY_MESSAGES, getFriendlyErrorMessage } from '../utils/errorMessages';
 
@@ -55,11 +55,13 @@ const ChatWindow = ({
   isPartnerTyping,
   blockedHint,
   onBlockUser,
+  onUnblockUser,
+  onOpenDirectChat,
   otherUnreadCount = 0,
 }) => {
   const { user } = useAuth();
   const { socket, isConnected, onlineUserIds } = useSocket();
-  const { showToast } = useToast();
+  const { toast } = useToast();
 
   const isGroup = Boolean(selectedGroup?._id);
   const activeChatId = isGroup ? selectedGroup._id : selectedUser?._id;
@@ -73,11 +75,11 @@ const ChatWindow = ({
 
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState('');
-  const [canRetrySend, setCanRetrySend] = useState(false);
   const [historyError, setHistoryError] = useState('');
   const [apiBlockedHint, setApiBlockedHint] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
+  const [profileSheetState, setProfileSheetState] = useState(null); // { userId, fromGroup }
+  const [groupSheetOpen, setGroupSheetOpen] = useState(false);
 
   // Media attachment state
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
@@ -98,10 +100,11 @@ const ChatWindow = ({
   const isTypingSentRef = useRef(false);
   const menuRef = useRef(null);
   const attachMenuRef = useRef(null);
+  const headerProfileTriggerRef = useRef(null);
   const uploadAbortRef = useRef(null);
   const voiceUploadAbortRef = useRef(null);
   const activeChatIdRef = useRef(null);
-  const failedRetryRef = useRef(null);
+  const activeSendToastIdRef = useRef(null);
   const refreshedMediaIdsRef = useRef(new Set());
 
   const markMediaUnavailable = useCallback((messageId) => {
@@ -174,16 +177,29 @@ const ChatWindow = ({
   );
 
   const clearSendError = useCallback(() => {
-    setSendError('');
-    setCanRetrySend(false);
-    failedRetryRef.current = null;
-  }, []);
+    if (activeSendToastIdRef.current) {
+      toast.dismiss(activeSendToastIdRef.current);
+      activeSendToastIdRef.current = null;
+    }
+  }, [toast]);
 
-  const setRetryableSendError = useCallback((message, retryFn) => {
-    setSendError(message);
-    failedRetryRef.current = typeof retryFn === 'function' ? retryFn : null;
-    setCanRetrySend(typeof retryFn === 'function');
-  }, []);
+  const setRetryableSendError = useCallback(
+    (message, retryFn) => {
+      const options =
+        typeof retryFn === 'function'
+          ? { action: { label: 'Retry', onClick: retryFn } }
+          : {};
+      activeSendToastIdRef.current = toast.error(message, options);
+    },
+    [toast]
+  );
+
+  const showSendToastError = useCallback(
+    (message) => {
+      activeSendToastIdRef.current = toast.error(message);
+    },
+    [toast]
+  );
 
   const emitMessageWithTimeout = useCallback(
     (eventName, payload, onComplete) => {
@@ -386,9 +402,25 @@ const ChatWindow = ({
         if (error.status === 403 || error.code === 'NOT_ALLOWED') {
           setApiBlockedHint(getFriendlyErrorMessage(error));
         } else {
-          setHistoryError(
-            getFriendlyErrorMessage(error, FRIENDLY_MESSAGES.LOAD_MESSAGES_FAILED)
+          const friendlyMsg = getFriendlyErrorMessage(
+            error,
+            FRIENDLY_MESSAGES.LOAD_MESSAGES_FAILED
           );
+          setHistoryError(friendlyMsg);
+          toast.error(friendlyMsg, {
+            action: {
+              label: 'Try again',
+              onClick: () => {
+                if (activeChatIdRef.current === targetId) {
+                  fetchInitialChat(
+                    targetId,
+                    groupMode,
+                    () => activeChatIdRef.current !== targetId
+                  );
+                }
+              },
+            },
+          });
           console.error('Failed to load chat history:', error.message);
         }
       } finally {
@@ -397,7 +429,7 @@ const ChatWindow = ({
         }
       }
     },
-    [scrollToBottom]
+    [scrollToBottom, toast]
   );
 
   // 1. Load initial chat history from MongoDB when a chat/group is opened
@@ -410,6 +442,8 @@ const ChatWindow = ({
       refreshedMediaIdsRef.current = new Set();
       clearSendError();
       setMenuOpen(false);
+      setProfileSheetState(null);
+      setGroupSheetOpen(false);
       setAttachMenuOpen(false);
       cancelActiveRecording();
       cancelVoiceUpload();
@@ -431,6 +465,8 @@ const ChatWindow = ({
     setFailedMediaIds({});
     refreshedMediaIdsRef.current = new Set();
     setMenuOpen(false);
+    setProfileSheetState(null);
+    setGroupSheetOpen(false);
     setAttachMenuOpen(false);
     setLightboxMedia(null);
     cancelActiveRecording();
@@ -501,8 +537,7 @@ const ChatWindow = ({
       if (error.status === 403 || error.code === 'NOT_ALLOWED') {
         setApiBlockedHint(getFriendlyErrorMessage(error));
       } else {
-        showToast(error, {
-          type: 'error',
+        toast.error(error, {
           fallback: FRIENDLY_MESSAGES.LOAD_MESSAGES_FAILED,
         });
       }
@@ -578,7 +613,6 @@ const ChatWindow = ({
   const handleInputChange = (e) => {
     const value = e.target.value;
     setText(value);
-    if (sendError) clearSendError();
 
     if (!socket || !activeChatId || !chatAllowed) return;
 
@@ -615,7 +649,7 @@ const ChatWindow = ({
 
     const validationError = validateClientMediaSelection(rawFile, category);
     if (validationError) {
-      setSendError(validationError);
+      showSendToastError(validationError);
       return;
     }
 
@@ -628,7 +662,7 @@ const ChatWindow = ({
           await compressImageFile(rawFile);
 
         if (compressedFile.size > CLIENT_MEDIA_RULES.image.maxBytes) {
-          setSendError(FRIENDLY_MESSAGES.FILE_TOO_LARGE);
+          showSendToastError(FRIENDLY_MESSAGES.FILE_TOO_LARGE);
           return;
         }
 
@@ -765,7 +799,7 @@ const ChatWindow = ({
       !navigator.mediaDevices?.getUserMedia ||
       typeof window.MediaRecorder === 'undefined'
     ) {
-      setSendError(FRIENDLY_MESSAGES.MIC_UNSUPPORTED);
+      showSendToastError(FRIENDLY_MESSAGES.MIC_UNSUPPORTED);
       return;
     }
 
@@ -776,7 +810,7 @@ const ChatWindow = ({
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch (err) {
-      setSendError(getFriendlyMicError(err));
+      showSendToastError(getFriendlyMicError(err));
       return;
     }
 
@@ -794,7 +828,7 @@ const ChatWindow = ({
         : new MediaRecorder(stream);
     } catch (err) {
       stream.getTracks().forEach((track) => track.stop());
-      setSendError(FRIENDLY_MESSAGES.RECORDING_FAILED);
+      showSendToastError(FRIENDLY_MESSAGES.RECORDING_FAILED);
       return;
     }
 
@@ -816,7 +850,7 @@ const ChatWindow = ({
       audioChunksRef.current = [];
       setIsRecording(false);
       setRecordingSeconds(0);
-      setSendError(FRIENDLY_MESSAGES.RECORDING_FAILED);
+      showSendToastError(FRIENDLY_MESSAGES.RECORDING_FAILED);
     };
 
     recorder.onstop = () => {
@@ -843,7 +877,7 @@ const ChatWindow = ({
       const blob = new Blob(chunks, { type: finalMime });
 
       if (elapsedSeconds < 0.8 || blob.size < 200) {
-        setSendError(FRIENDLY_MESSAGES.RECORDING_EMPTY);
+        showSendToastError(FRIENDLY_MESSAGES.RECORDING_EMPTY);
         return;
       }
 
@@ -891,7 +925,7 @@ const ChatWindow = ({
 
   // 8. Send text or non-voice media + emit Socket.io message
   const emitOutgoingPayload = useCallback(
-    (eventName, messagePayload, hasUploadedMedia) => {
+    (eventName, messagePayload, hasUploadedMedia, targetChatId) => {
       setSending(true);
       clearSendError();
 
@@ -901,19 +935,29 @@ const ChatWindow = ({
 
         if (ack?.success && ack?.message) {
           clearSendError();
-          setText('');
-          if (hasUploadedMedia) clearPendingMedia();
-          setMessages((prev) => {
-            if (prev.some((m) => m._id === ack.message._id)) return prev;
-            return [...prev, ack.message];
-          });
-          scrollToBottom('smooth');
+          if (activeChatIdRef.current === targetChatId) {
+            setText('');
+            if (hasUploadedMedia) clearPendingMedia();
+            setMessages((prev) => {
+              if (prev.some((m) => m._id === ack.message._id)) return prev;
+              return [...prev, ack.message];
+            });
+            scrollToBottom('smooth');
+          }
         } else if (ack?.code === 'NOT_ALLOWED' || ack?.statusCode === 403) {
-          setApiBlockedHint(getFriendlyErrorMessage(ack));
+          if (activeChatIdRef.current === targetChatId) {
+            setApiBlockedHint(getFriendlyErrorMessage(ack));
+          }
         } else {
           setRetryableSendError(
             getFriendlyErrorMessage(ack, FRIENDLY_MESSAGES.MESSAGE_NOT_SENT),
-            () => emitOutgoingPayload(eventName, messagePayload, hasUploadedMedia)
+            () =>
+              emitOutgoingPayload(
+                eventName,
+                messagePayload,
+                hasUploadedMedia,
+                targetChatId
+              )
           );
         }
       });
@@ -923,6 +967,77 @@ const ChatWindow = ({
       clearSendError,
       emitMessageWithTimeout,
       scrollToBottom,
+      setRetryableSendError,
+    ]
+  );
+
+  const sendMediaOrText = useCallback(
+    async ({ targetChatId, groupMode, mediaItem, messageText }) => {
+      if (!targetChatId) return;
+
+      setSending(true);
+      clearSendError();
+
+      let messagePayload = {
+        ...(groupMode ? { groupId: targetChatId } : { receiverId: targetChatId }),
+        type: 'text',
+        text: messageText,
+      };
+
+      const hadMedia = Boolean(mediaItem);
+
+      if (mediaItem) {
+        setUploadProgress(0);
+        const { promise, abort } = uploadMediaWithProgress({
+          file: mediaItem.file,
+          ...(groupMode ? { groupId: targetChatId } : { receiverId: targetChatId }),
+          onProgress: setUploadProgress,
+        });
+        uploadAbortRef.current = abort;
+
+        try {
+          const uploaded = await promise;
+          uploadAbortRef.current = null;
+          messagePayload = {
+            ...(groupMode ? { groupId: targetChatId } : { receiverId: targetChatId }),
+            type: uploaded.type,
+            text: messageText,
+            file: uploaded.file,
+          };
+        } catch (err) {
+          uploadAbortRef.current = null;
+          setUploadProgress(null);
+          setSending(false);
+
+          if (err.aborted) return;
+          if (err.status === 403 || err.code === 'NOT_ALLOWED') {
+            if (activeChatIdRef.current === targetChatId) {
+              setApiBlockedHint(getFriendlyErrorMessage(err));
+              clearPendingMedia();
+            }
+            return;
+          }
+          setRetryableSendError(
+            getFriendlyErrorMessage(err, FRIENDLY_MESSAGES.UPLOAD_FAILED),
+            () =>
+              sendMediaOrText({
+                targetChatId,
+                groupMode,
+                mediaItem,
+                messageText,
+              })
+          );
+          return;
+        }
+      }
+
+      const eventName = groupMode ? 'group:message:send' : 'message:send';
+      emitOutgoingPayload(eventName, messagePayload, hadMedia, targetChatId);
+    },
+    [
+      clearPendingMedia,
+      clearSendError,
+      emitOutgoingPayload,
       setRetryableSendError,
     ]
   );
@@ -937,56 +1052,12 @@ const ChatWindow = ({
     if (!pendingMedia && !trimmed) return;
 
     stopTypingNow(activeChatId, isGroup);
-    setSending(true);
-    clearSendError();
-
-    let messagePayload = {
-      ...(isGroup ? { groupId: activeChatId } : { receiverId: activeChatId }),
-      type: 'text',
-      text: trimmed,
-    };
-
-    const hadMedia = Boolean(pendingMedia);
-
-    if (pendingMedia) {
-      setUploadProgress(0);
-      const { promise, abort } = uploadMediaWithProgress({
-        file: pendingMedia.file,
-        ...(isGroup ? { groupId: activeChatId } : { receiverId: activeChatId }),
-        onProgress: setUploadProgress,
-      });
-      uploadAbortRef.current = abort;
-
-      try {
-        const uploaded = await promise;
-        uploadAbortRef.current = null;
-        messagePayload = {
-          ...(isGroup ? { groupId: activeChatId } : { receiverId: activeChatId }),
-          type: uploaded.type,
-          text: trimmed,
-          file: uploaded.file,
-        };
-      } catch (err) {
-        uploadAbortRef.current = null;
-        setUploadProgress(null);
-        setSending(false);
-
-        if (err.aborted) return;
-        if (err.status === 403 || err.code === 'NOT_ALLOWED') {
-          setApiBlockedHint(getFriendlyErrorMessage(err));
-          clearPendingMedia();
-          return;
-        }
-        setRetryableSendError(
-          getFriendlyErrorMessage(err, FRIENDLY_MESSAGES.UPLOAD_FAILED),
-          () => handleSend()
-        );
-        return;
-      }
-    }
-
-    const eventName = isGroup ? 'group:message:send' : 'message:send';
-    emitOutgoingPayload(eventName, messagePayload, hadMedia);
+    await sendMediaOrText({
+      targetChatId: activeChatId,
+      groupMode: isGroup,
+      mediaItem: pendingMedia,
+      messageText: trimmed,
+    });
   };
 
   const handleBlockClick = async () => {
@@ -1155,6 +1226,14 @@ const ChatWindow = ({
         menuOpen={menuOpen}
         onToggleMenu={() => setMenuOpen((prev) => !prev)}
         onBlockClick={handleBlockClick}
+        profileTriggerRef={headerProfileTriggerRef}
+        onOpenProfile={() => {
+          if (isGroup && selectedGroup) {
+            setGroupSheetOpen(true);
+          } else if (selectedUser?._id) {
+            setProfileSheetState({ userId: selectedUser._id, fromGroup: false });
+          }
+        }}
       />
 
       {/* Messages area */}
@@ -1179,8 +1258,8 @@ const ChatWindow = ({
           </div>
         ) : historyError && messages.length === 0 ? (
           <div className="chat-empty">
-            <div className="chat-history-error" role="alert">
-              <FormError message={historyError} />
+            <div className="chat-history-error">
+              <div className="chat-empty-pill">{historyError}</div>
               <button
                 type="button"
                 className="retry-inline-btn"
@@ -1219,7 +1298,22 @@ const ChatWindow = ({
                   <div className={`message-row ${isMine ? 'mine' : 'theirs'}`}>
                     <div className="message-bubble">
                       {isGroup && !isMine && msg.sender?.name && (
-                        <div className="msg-group-sender">{msg.sender.name}</div>
+                        msg.sender?._id ? (
+                          <button
+                            type="button"
+                            className="msg-group-sender msg-group-sender-btn"
+                            onClick={() =>
+                              setProfileSheetState({
+                                userId: msg.sender._id,
+                                fromGroup: false,
+                              })
+                            }
+                          >
+                            {msg.sender.name}
+                          </button>
+                        ) : (
+                          <div className="msg-group-sender">{msg.sender.name}</div>
+                        )
                       )}
                       {renderMessageContent(msg)}
                       <div className="message-meta">
@@ -1247,22 +1341,6 @@ const ChatWindow = ({
       {disabledReason && (
         <div className="chat-disabled-hint" role="status">
           {disabledReason}
-        </div>
-      )}
-
-      {sendError && !disabledReason && (
-        <div className="chat-error-row chat-send-error">
-          <FormError message={sendError} className="chat-form-error" />
-          {canRetrySend && (
-            <button
-              type="button"
-              className="retry-inline-btn"
-              onClick={() => failedRetryRef.current?.()}
-              disabled={sending}
-            >
-              Retry
-            </button>
-          )}
         </div>
       )}
 
@@ -1571,6 +1649,35 @@ const ChatWindow = ({
           </div>
         </div>
       )}
+
+      <GroupMembersSheet
+        group={selectedGroup}
+        isOpen={Boolean(isGroup && groupSheetOpen)}
+        onClose={() => setGroupSheetOpen(false)}
+        returnFocusRef={headerProfileTriggerRef}
+        onSelectMember={(memberId) => {
+          setGroupSheetOpen(false);
+          setProfileSheetState({ userId: memberId, fromGroup: true });
+        }}
+      />
+
+      <UserProfileSheet
+        userId={profileSheetState?.userId}
+        isOpen={Boolean(profileSheetState?.userId)}
+        onClose={() => setProfileSheetState(null)}
+        onBack={
+          profileSheetState?.fromGroup
+            ? () => {
+                setProfileSheetState(null);
+                setGroupSheetOpen(true);
+              }
+            : null
+        }
+        returnFocusRef={headerProfileTriggerRef}
+        onMessageUser={onOpenDirectChat}
+        onBlockUser={onBlockUser}
+        onUnblockUser={onUnblockUser}
+      />
     </main>
   );
 };

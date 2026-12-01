@@ -1,1 +1,4 @@
-/*    /index.html   200
+/health   https://<my-render-url>/health       200
+/api/*    https://<my-render-url>/api/:splat   200
+/auth/*   https://<my-render-url>/auth/:splat  200
+/*        /index.html                          200

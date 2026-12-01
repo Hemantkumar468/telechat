@@ -48,7 +48,8 @@ app.use(
     cookie: {
       httpOnly: true,
       secure: isProduction,
-      sameSite: isProduction ? 'none' : 'lax',
+      // Same-origin via Netlify proxy in production, so 'lax' works reliably on mobile browsers
+      sameSite: 'lax',
       maxAge: 10 * 60 * 1000, // 10 minutes
     },
   })
@@ -62,7 +63,7 @@ app.get('/', (req, res) => {
   res.status(200).send('Server is running');
 });
 
-app.get('/health', (req, res) => {
+app.get(['/health', '/api/health'], (req, res) => {
   res.status(200).json({
     status: 'ok',
     message: 'Server is running',

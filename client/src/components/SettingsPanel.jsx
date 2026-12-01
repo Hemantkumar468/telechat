@@ -12,7 +12,6 @@ import {
 } from '../utils/settingsCopy';
 import { trapTabKey } from '../utils/focusTrap';
 import Avatar from './Avatar';
-import FormError from './FormError';
 import EditProfileView from './settings/EditProfileView';
 import ViewProfileView from './settings/ViewProfileView';
 import BlockedUsersView from './settings/BlockedUsersView';
@@ -29,7 +28,6 @@ const SettingsPanel = ({ isOpen, onClose, returnFocusRef }) => {
 
   // Avatar file selection & preview state
   const [avatarPreview, setAvatarPreview] = useState(null); // { file, url }
-  const [avatarError, setAvatarError] = useState('');
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
 
   const panelRef = useRef(null);
@@ -43,7 +41,6 @@ const SettingsPanel = ({ isOpen, onClose, returnFocusRef }) => {
       if (prev?.url) URL.revokeObjectURL(prev.url);
       return null;
     });
-    setAvatarError('');
   }, []);
 
   // Reset sub-screen and focus into the panel when opened; restore focus on close
@@ -127,21 +124,17 @@ const SettingsPanel = ({ isOpen, onClose, returnFocusRef }) => {
     event.target.value = '';
     if (!file) return;
 
-    setAvatarError('');
-
     const lowerName = (file.name || '').toLowerCase();
     const validExt = ALLOWED_AVATAR_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
     const mime = (file.type || '').toLowerCase();
     const validMime = mime ? ALLOWED_AVATAR_TYPES.includes(mime) : validExt;
 
     if (!validExt || !validMime) {
-      setAvatarError(SETTINGS_COPY.avatar.invalidType);
       showToast(SETTINGS_COPY.avatar.invalidType, { type: 'error' });
       return;
     }
 
     if (file.size > MAX_AVATAR_BYTES) {
-      setAvatarError(SETTINGS_COPY.avatar.tooLarge);
       showToast(SETTINGS_COPY.avatar.tooLarge, { type: 'error' });
       return;
     }
@@ -157,7 +150,6 @@ const SettingsPanel = ({ isOpen, onClose, returnFocusRef }) => {
     if (!avatarPreview?.file || uploadingAvatar) return;
 
     setUploadingAvatar(true);
-    setAvatarError('');
 
     try {
       const formData = new FormData();
@@ -182,7 +174,6 @@ const SettingsPanel = ({ isOpen, onClose, returnFocusRef }) => {
         error,
         SETTINGS_COPY.avatar.uploadFailed
       );
-      setAvatarError(friendly);
       showToast(friendly, { type: 'error' });
     } finally {
       setUploadingAvatar(false);
@@ -324,8 +315,6 @@ const SettingsPanel = ({ isOpen, onClose, returnFocusRef }) => {
                 </div>
               </div>
             </div>
-
-            {avatarError && <FormError message={avatarError} className="settings-avatar-error" />}
 
             {/* Preview + Save / Cancel when a new avatar is picked */}
             {avatarPreview && (

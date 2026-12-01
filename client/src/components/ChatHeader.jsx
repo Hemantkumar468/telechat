@@ -14,6 +14,8 @@ const ChatHeader = ({
   menuOpen,
   onToggleMenu,
   onBlockClick,
+  onOpenProfile,
+  profileTriggerRef,
 }) => {
   const statusText = !chatAllowed
     ? 'unavailable'
@@ -64,14 +66,26 @@ const ChatHeader = ({
         )}
       </button>
 
-      <Avatar user={activeTarget} size={42} isOnline={isOnline} />
+      <button
+        ref={profileTriggerRef}
+        type="button"
+        className="chat-header-profile-btn"
+        onClick={onOpenProfile}
+        aria-label={
+          isGroup
+            ? `View ${activeTarget.name} group members`
+            : `View ${activeTarget.name}'s profile`
+        }
+      >
+        <Avatar user={activeTarget} size={42} isOnline={isOnline} />
 
-      <div className="chat-header-info">
-        <div className="chat-header-name" title={activeTarget.name}>
-          {activeTarget.name}
+        <div className="chat-header-info">
+          <div className="chat-header-name" title={activeTarget.name}>
+            {activeTarget.name}
+          </div>
+          <div className={`chat-header-status ${statusClass}`}>{statusText}</div>
         </div>
-        <div className={`chat-header-status ${statusClass}`}>{statusText}</div>
-      </div>
+      </button>
 
       {/* Header overflow menu with "Block user" for 1-to-1 chats */}
       {!isGroup && chatAllowed && (

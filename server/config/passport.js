@@ -8,9 +8,9 @@ passport.use(
     {
       clientID: process.env.GOOGLE_CLIENT_ID,
       clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-      callbackURL: process.env.GOOGLE_CALLBACK_URL,
+      callbackURL: process.env.GOOGLE_CALLBACK_URL || '/auth/google/callback',
       scope: ['profile', 'email'],
-      proxy: true, // Trust Render/reverse proxy headers
+      proxy: true, // Trust Render/Netlify reverse proxy headers
       // Use HMAC-signed + sameSite:'lax' state store for CSRF protection
       store: oauthStateStore,
     },

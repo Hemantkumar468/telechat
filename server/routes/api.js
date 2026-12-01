@@ -1,5 +1,6 @@
 const express = require('express');
 const path = require('path');
+const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const multer = require('multer');
 const User = require('../models/User');
@@ -29,8 +30,8 @@ const {
   validateUploadedFile,
 } = require('../utils/mediaValidation');
 const { assertGroupMember } = require('../utils/groupHelpers');
-const { formatUserForViewer } = require('../utils/privacy');
-const { syncUserPresence } = require('../socket/socketHandler');
+const { formatUserForViewer, buildViewedProfile } = require('../utils/privacy');
+const { syncUserPresence, isUserOnline } = require('../socket/socketHandler');
 const groupRoutes = require('./groups');
 const settingsRoutes = require('./settings');
 const { AppError, ERROR_CODES, defaultCodeForStatus } = require('../utils/AppError');
@@ -123,6 +124,34 @@ router.get(
   })
 );
 
+// @route   GET /api/socket-token
+// @desc    Issues a short-lived (60s) token so Socket.io can connect directly to Render without third-party cookies
+router.get(
+  '/socket-token',
+  asyncHandler(async (req, res) => {
+    if (!process.env.JWT_SECRET) {
+      throw createHttpError(
+        500,
+        'Something went wrong on our side. Please try again in a moment.',
+        ERROR_CODES.SERVER_ERROR
+      );
+    }
+
+    const token = jwt.sign(
+      { id: req.user._id.toString(), purpose: 'socket' },
+      process.env.JWT_SECRET,
+      { expiresIn: '60s' }
+    );
+
+    res.set('Cache-Control', 'no-store');
+    res.status(200).json({
+      success: true,
+      token,
+      expiresIn: 60,
+    });
+  })
+);
+
 // @route   GET /api/users?search=
 // @desc    Searches registered users excluding myself and anyone blocked either way,
 //          enforces privacy settings and annotates connection state
@@ -211,6 +240,169 @@ router.get(
     res.status(200).json({
       success: true,
       users: enrichedUsers,
+    });
+  })
+);
+
+// @route   GET /api/users/:id/profile
+// @desc    Returns a privacy-filtered user profile + shared media based on relationship
+router.get(
+  '/users/:id/profile',
+  asyncHandler(async (req, res) => {
+    const targetId = req.params.id;
+    const myId = req.user._id.toString();
+
+    assertValidObjectId(targetId, 'user ID');
+
+    const targetUser = await User.findById(targetId)
+      .select('name username bio email avatar avatarKey lastSeen settings createdAt')
+      .lean();
+
+    if (!targetUser) {
+      throw createHttpError(404, 'This user could not be found.', ERROR_CODES.USER_NOT_FOUND);
+    }
+
+    const isSelf = targetId === myId;
+    let block = null;
+    let connection = null;
+
+    if (!isSelf) {
+      [block, connection] = await Promise.all([
+        getBlockBetween(myId, targetId),
+        Connection.findOne({ pairKey: Connection.buildPairKey(myId, targetId) }).lean(),
+      ]);
+    }
+
+    const isBlocked = Boolean(block);
+    const blockedByMe = Boolean(block && block.blocker?.toString() === myId);
+    const isContact = !isBlocked && !isSelf && connection?.status === 'accepted';
+
+    let relationship = 'none';
+    if (isSelf) {
+      relationship = 'self';
+    } else if (isBlocked) {
+      relationship = 'unavailable';
+    } else if (connection?.status === 'accepted') {
+      relationship = 'accepted';
+    } else if (connection?.status === 'pending') {
+      relationship =
+        connection.requester.toString() === myId
+          ? 'outgoing_pending'
+          : 'incoming_pending';
+    }
+
+    const profile = buildViewedProfile(targetUser, {
+      isContact,
+      isBlocked,
+      isSelf,
+      isOnline: !isBlocked && isUserOnline(targetId),
+    });
+
+    await hydrateAvatarUrls(profile);
+
+    const isMuted =
+      !isSelf &&
+      Array.isArray(req.user.mutedUsers) &&
+      req.user.mutedUsers.some((mutedId) => mutedId.toString() === targetId);
+
+    let sharedMedia = [];
+    if (!isBlocked && (isContact || isSelf)) {
+      const mediaQuery = isSelf
+        ? { sender: req.user._id, receiver: req.user._id }
+        : {
+            $or: [
+              { sender: req.user._id, receiver: targetId },
+              { sender: targetId, receiver: req.user._id },
+            ],
+          };
+
+      const mediaDocs = await Message.find({
+        ...mediaQuery,
+        type: { $in: ['image', 'video', 'document', 'audio'] },
+        deletedForEveryone: { $ne: true },
+        deletedFor: { $ne: req.user._id },
+      })
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(36)
+        .lean();
+
+      const hydratedMedia = await hydrateMessagesList(mediaDocs);
+      sharedMedia = hydratedMedia.map((m) => ({
+        _id: m._id,
+        type: m.type,
+        file: m.file,
+        duration: m.duration || m.file?.duration || 0,
+        createdAt: m.createdAt,
+        sender: m.sender,
+      }));
+    }
+
+    res.status(200).json({
+      success: true,
+      available: !isBlocked,
+      relationship,
+      requestId: !isBlocked && connection ? connection._id : null,
+      isSelf,
+      isContact,
+      blockedByMe,
+      isMuted,
+      canMessage: !isBlocked && isContact,
+      profile,
+      sharedMedia,
+    });
+  })
+);
+
+// @route   PATCH /api/users/:id/mute
+// @desc    Mutes or unmutes notifications from :id for the logged-in user
+router.patch(
+  '/users/:id/mute',
+  asyncHandler(async (req, res) => {
+    const targetId = req.params.id;
+    const myId = req.user._id.toString();
+
+    assertValidObjectId(targetId, 'user ID');
+    if (targetId === myId) {
+      throw createHttpError(400, 'You cannot mute yourself.', ERROR_CODES.VALIDATION_ERROR);
+    }
+
+    const targetExists = await User.exists({ _id: targetId });
+    if (!targetExists) {
+      throw createHttpError(404, 'This user could not be found.', ERROR_CODES.USER_NOT_FOUND);
+    }
+
+    const currentlyMuted =
+      Array.isArray(req.user.mutedUsers) &&
+      req.user.mutedUsers.some((mutedId) => mutedId.toString() === targetId);
+
+    let nextMuted = !currentlyMuted;
+    if (req.body && typeof req.body.muted === 'boolean') {
+      nextMuted = req.body.muted;
+    }
+
+    const updatedUser = await User.findByIdAndUpdate(
+      req.user._id,
+      nextMuted
+        ? { $addToSet: { mutedUsers: targetId } }
+        : { $pull: { mutedUsers: targetId } },
+      { new: true }
+    ).select('-__v');
+
+    const formattedUser = formatUserForViewer(updatedUser, { isSelf: true });
+    await hydrateAvatarUrls(formattedUser);
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to(myId).emit('settings:updated', {
+        settings: formattedUser.settings,
+        user: formattedUser,
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      targetUserId: targetId,
+      isMuted: nextMuted,
     });
   })
 );

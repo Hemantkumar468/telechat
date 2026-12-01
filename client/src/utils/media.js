@@ -1,4 +1,4 @@
-import { API_URL, apiFetch, handleSessionEnded } from './api';
+import { apiFetch, handleSessionEnded } from './api';
 import { FRIENDLY_MESSAGES, getFriendlyErrorMessage } from './errorMessages';
 
 const MB = 1024 * 1024;
@@ -247,7 +247,7 @@ export const uploadMediaWithProgress = ({
       ? `groupId=${encodeURIComponent(groupId)}`
       : `receiverId=${encodeURIComponent(receiverId)}`;
 
-    xhr.open('POST', `${API_URL}/api/upload?${queryParam}`);
+    xhr.open('POST', `/api/upload?${queryParam}`);
     xhr.withCredentials = true;
     xhr.timeout = 120000; // 2 minute upload timeout
 

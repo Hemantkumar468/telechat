@@ -4,7 +4,6 @@ import { apiFetch } from '../../utils/api';
 import { getFriendlyErrorMessage } from '../../utils/errorMessages';
 import { SETTINGS_COPY } from '../../utils/settingsCopy';
 import Avatar from '../Avatar';
-import FormError from '../FormError';
 
 const BlockedUsersView = ({ onToast }) => {
   const { socket } = useSocket();
@@ -19,13 +18,25 @@ const BlockedUsersView = ({ onToast }) => {
       const data = await apiFetch('/api/blocks');
       setBlocks(data.blocks || []);
     } catch (error) {
-      setLoadError(
-        getFriendlyErrorMessage(error, SETTINGS_COPY.blockedUsers.loadFailed)
+      const msg = getFriendlyErrorMessage(
+        error,
+        SETTINGS_COPY.blockedUsers.loadFailed
       );
+      setLoadError(msg);
+      onToast(msg, {
+        type: 'error',
+        action: {
+          label: SETTINGS_COPY.blockedUsers.retryBtn,
+          onClick: () => {
+            setLoading(true);
+            loadBlocks();
+          },
+        },
+      });
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onToast]);
 
   useEffect(() => {
     loadBlocks();
@@ -75,7 +86,7 @@ const BlockedUsersView = ({ onToast }) => {
 
       {loadError && (
         <div className="settings-blocked-error">
-          <FormError message={loadError} />
+          <div className="settings-empty-note">{loadError}</div>
           <button
             type="button"
             className="retry-inline-btn"

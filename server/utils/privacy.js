@@ -126,6 +126,104 @@ const formatUserForViewer = (
 };
 
 /**
+ * Builds the strict profile payload for GET /api/users/:id/profile.
+ * Completely omits any field hidden by block status or target user's privacy settings.
+ */
+const buildViewedProfile = (
+  userDoc,
+  { isContact = false, isBlocked = false, isSelf = false, isOnline = false } = {}
+) => {
+  if (!userDoc) return null;
+  const plain = typeof userDoc.toObject === 'function' ? userDoc.toObject() : userDoc;
+  const rawPrivacy = isPlainObject(plain.settings?.privacy)
+    ? plain.settings.privacy
+    : {};
+  const safePublicAvatar = sanitizeLegacyAvatar(plain.avatar);
+
+  if (isBlocked) {
+    return {
+      _id: plain._id,
+      name: plain.name,
+    };
+  }
+
+  if (isSelf) {
+    return {
+      _id: plain._id,
+      name: plain.name,
+      ...(plain.username ? { username: plain.username } : {}),
+      ...(plain.bio ? { bio: plain.bio } : {}),
+      ...(plain.email ? { email: plain.email } : {}),
+      ...(plain.avatarKey
+        ? { _avatarKey: plain.avatarKey }
+        : safePublicAvatar
+        ? { avatar: safePublicAvatar }
+        : {}),
+      lastSeen: plain.lastSeen || plain.createdAt || null,
+      isOnline: Boolean(isOnline),
+      createdAt: plain.createdAt,
+    };
+  }
+
+  const getPrivacyRule = (key) =>
+    ALLOWED_PRIVACY.has(rawPrivacy[key]) ? rawPrivacy[key] : 'everyone';
+
+  const canSeePhoto = canViewerSeeField(
+    getPrivacyRule('profilePhoto'),
+    isContact,
+    false
+  );
+  const canSeeBio = canViewerSeeField(getPrivacyRule('bio'), isContact, false);
+  const canSeeEmail = canViewerSeeField(getPrivacyRule('email'), isContact, false);
+  const canSeeLastSeen = canViewerSeeField(
+    getPrivacyRule('lastSeen'),
+    isContact,
+    false
+  );
+  const canSeeOnline = canViewerSeeField(
+    getPrivacyRule('onlineStatus'),
+    isContact,
+    false
+  );
+
+  const profile = {
+    _id: plain._id,
+    name: plain.name,
+    createdAt: plain.createdAt,
+  };
+
+  if (plain.username) {
+    profile.username = plain.username;
+  }
+
+  if (canSeePhoto) {
+    if (plain.avatarKey) {
+      profile._avatarKey = plain.avatarKey;
+    } else if (safePublicAvatar) {
+      profile.avatar = safePublicAvatar;
+    }
+  }
+
+  if (canSeeBio && plain.bio) {
+    profile.bio = plain.bio;
+  }
+
+  if (canSeeEmail && plain.email) {
+    profile.email = plain.email;
+  }
+
+  if (canSeeLastSeen) {
+    profile.lastSeen = plain.lastSeen || null;
+  }
+
+  if (canSeeOnline) {
+    profile.isOnline = Boolean(isOnline);
+  }
+
+  return profile;
+};
+
+/**
  * Returns a Set of accepted contact user ID strings for the given user.
  */
 const getAcceptedContactIdSet = async (userId) => {
@@ -249,6 +347,7 @@ module.exports = {
   normalizeSettings,
   canViewerSeeField,
   formatUserForViewer,
+  buildViewedProfile,
   getAcceptedContactIdSet,
   validateSettingsPatch,
 };

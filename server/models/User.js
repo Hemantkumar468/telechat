@@ -54,6 +54,12 @@ const userSchema = new mongoose.Schema({
     type: Date,
     default: Date.now,
   },
+  mutedUsers: [
+    {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+    },
+  ],
   settings: {
     theme: {
       type: String,

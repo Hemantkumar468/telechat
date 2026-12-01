@@ -1,17 +1,23 @@
 import axios from 'axios';
 import { FRIENDLY_MESSAGES, getFriendlyErrorMessage } from './errorMessages';
 
-// Backend base URL for REST, uploads, OAuth and Socket.io.
-// Set VITE_API_URL at build time (e.g. in the Netlify dashboard). The localhost
-// fallback is only used during local development (`npm run dev`).
-const rawApiUrl =
-  import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:5000' : '');
+// All HTTP requests (/api/*, /auth/*, /health) use relative same-origin paths so they go through
+// Netlify _redirects in production and Vite's dev proxy locally, avoiding third-party cookie issues.
+export const API_URL = '';
 
-if (!rawApiUrl && import.meta.env.PROD) {
-  console.error('VITE_API_URL is not set. Set it in your Netlify environment variables and redeploy.');
+// Socket.io connects directly to the backend because Netlify redirects do not proxy WebSockets.
+const rawSocketUrl =
+  import.meta.env.VITE_SOCKET_URL ||
+  import.meta.env.VITE_API_URL ||
+  (import.meta.env.DEV ? 'http://localhost:5000' : '');
+
+if (!rawSocketUrl && import.meta.env.PROD) {
+  console.error(
+    'VITE_SOCKET_URL is not set. Set it in your Netlify environment variables to enable live messaging.'
+  );
 }
 
-export const API_URL = rawApiUrl.replace(/\/+$/, '');
+export const SOCKET_URL = rawSocketUrl.replace(/\/+$/, '');
 
 let redirectingForSessionEnd = false;
 
@@ -25,8 +31,8 @@ export const handleSessionEnded = () => {
 };
 
 export const apiClient = axios.create({
-  baseURL: API_URL,
-  withCredentials: true, // Essential for sending/receiving the httpOnly JWT cookie
+  baseURL: '',
+  withCredentials: true, // Essential for sending/receiving the same-origin httpOnly JWT cookie
   timeout: 15000,
   headers: {
     'Content-Type': 'application/json',

@@ -43,8 +43,11 @@ export const FRIENDLY_MESSAGES = {
 
   // Auth / login states
   OAUTH_FAILED: 'Could not sign you in with Google. Please try again.',
-  OAUTH_CANCELLED: 'Sign-in was cancelled. Tap below to try again.',
+  OAUTH_CANCELLED: 'Sign-in was cancelled. Tap Try again to restart.',
   SESSION_ENDED: 'Your session has ended. Please sign in again.',
+  SERVER_WAKING: 'Waking up the server, please wait...',
+  SERVER_WAKEUP_FAILED: 'Could not connect right now. Please check your internet and tap Try again.',
+  IN_APP_BROWSER: 'Please open this link in Chrome or Safari to sign in with Google.',
 
   // Messaging, uploads & voice recording
   MESSAGE_NOT_SENT: 'Message not sent. Tap Retry to send it again.',
@@ -84,6 +87,10 @@ const HTTP_STATUS_MAP = {
 
 const TECHNICAL_PATTERNS = [
   /error\s*\d{3}/i,
+  /\bhttp\s*\d{3}\b/i,
+  /\boauth\b/i,
+  /\bjwt\b/i,
+  /\bcookie\b/i,
   /\bcors\b/i,
   /\bundefined\b/i,
   /\bnull\b/i,
@@ -167,12 +174,18 @@ export const getFriendlyLoginError = ({ errorCode, reason }) => {
   if (reason === 'session_ended') {
     return FRIENDLY_MESSAGES.SESSION_ENDED;
   }
+  if (!errorCode && reason) {
+    return FRIENDLY_MESSAGES.OAUTH_FAILED;
+  }
   if (!errorCode) return '';
   if (errorCode === 'access_denied' || errorCode === 'oauth_cancelled') {
     return FRIENDLY_MESSAGES.OAUTH_CANCELLED;
   }
   if (errorCode === 'session_ended' || errorCode === 'unauthorized') {
     return FRIENDLY_MESSAGES.SESSION_ENDED;
+  }
+  if (errorCode === 'offline') {
+    return FRIENDLY_MESSAGES.OFFLINE;
   }
   return FRIENDLY_MESSAGES.OAUTH_FAILED;
 };

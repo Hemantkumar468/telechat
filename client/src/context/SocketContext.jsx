@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { io } from 'socket.io-client';
-import { API_URL, handleSessionEnded } from '../utils/api';
+import { SOCKET_URL, handleSessionEnded } from '../utils/api';
 import { useAuth } from './AuthContext';
 import { emitToastEvent } from './ToastContext';
 import { FRIENDLY_MESSAGES } from '../utils/errorMessages';
@@ -9,7 +9,8 @@ const SocketContext = createContext(null);
 
 /**
  * Manages the authenticated Socket.io connection and live online user tracking.
- * Only connects when a logged-in user exists; sends cookies with withCredentials: true.
+ * Uses a fresh short-lived JWT from /api/socket-token on every connect and reconnect
+ * so direct Render WebSockets work even when browsers block third-party cookies.
  */
 export const SocketProvider = ({ children }) => {
   const { user } = useAuth();
@@ -31,9 +32,51 @@ export const SocketProvider = ({ children }) => {
 
     setSocketStatus('reconnecting');
 
-    // withCredentials: true sends the httpOnly JWT cookie during the Socket.io handshake
-    const newSocket = io(API_URL, {
-      withCredentials: true,
+    let isDisposed = false;
+    let lastTokenFailureType = null; // 'auth' | 'network' | null
+
+    // Fetch a fresh short-lived (60s) socket token on initial connect and every reconnect attempt
+    const newSocket = io(SOCKET_URL || undefined, {
+      withCredentials: false,
+      auth: async (cb) => {
+        lastTokenFailureType = null;
+        try {
+          const response = await fetch('/api/socket-token', {
+            method: 'GET',
+            credentials: 'include',
+            cache: 'no-store',
+          });
+
+          if (response.status === 401 || response.status === 403) {
+            lastTokenFailureType = 'auth';
+            cb({});
+            return;
+          }
+
+          if (!response.ok) {
+            lastTokenFailureType = 'network';
+            cb({});
+            return;
+          }
+
+          const data = await response.json();
+          if (isDisposed) {
+            cb({});
+            return;
+          }
+
+          if (!data?.token) {
+            lastTokenFailureType = 'auth';
+            cb({});
+            return;
+          }
+
+          cb({ token: data.token });
+        } catch (err) {
+          lastTokenFailureType = 'network';
+          cb({});
+        }
+      },
     });
 
     newSocket.on('connect', () => {
@@ -60,11 +103,19 @@ export const SocketProvider = ({ children }) => {
     });
 
     newSocket.on('connect_error', (err) => {
+      if (isDisposed) return;
       console.error('Socket connection error:', err?.message || 'Handshake failed');
       setIsConnected(false);
 
+      // If /api/socket-token failed due to offline/Render wake-up rather than 401, keep reconnecting
+      if (lastTokenFailureType === 'network') {
+        setSocketStatus('reconnecting');
+        return;
+      }
+
       const errCode = err?.data?.code;
       const isAuthFailure =
+        lastTokenFailureType === 'auth' ||
         errCode === 'AUTH_REQUIRED' ||
         /session has ended|authentication|token/i.test(err?.message || '');
 
@@ -113,6 +164,7 @@ export const SocketProvider = ({ children }) => {
     setSocket(newSocket);
 
     return () => {
+      isDisposed = true;
       newSocket.disconnect();
       setSocket(null);
       setIsConnected(false);
