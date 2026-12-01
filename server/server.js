@@ -15,15 +15,13 @@ const { notFound, errorHandler } = require('./middleware/errorHandler');
 const initializeSocket = require('./socket/socketHandler');
 
 const app = express();
-const httpServer = http.createServer(app);
+const server = http.createServer(app);
 
 const isProduction = process.env.NODE_ENV === 'production';
 const clientUrl = process.env.CLIENT_URL || 'http://localhost:5173';
 
-// Trust the first reverse proxy in production so secure cookies work properly
-if (isProduction) {
-  app.set('trust proxy', 1);
-}
+// Trust the first reverse proxy (required on Render for secure cookies & rate limiting)
+app.set('trust proxy', 1);
 
 // 1. CORS configuration (credentials: true is required for httpOnly cookies)
 app.use(
@@ -49,7 +47,7 @@ app.use(
     cookie: {
       httpOnly: true,
       secure: isProduction,
-      sameSite: 'lax', // Required for top-level OAuth redirect back from Google
+      sameSite: isProduction ? 'none' : 'lax',
       maxAge: 10 * 60 * 1000, // 10 minutes
     },
   })
@@ -58,7 +56,20 @@ app.use(
 // 4. Initialize Passport (without passport.session())
 app.use(passport.initialize());
 
-// 5. Basic rate limiting to protect auth and API endpoints
+// 5. Public root & health routes (placed BEFORE auth/API routes, no auth middleware)
+app.get('/', (req, res) => {
+  res.status(200).send('Server is running');
+});
+
+app.get('/health', (req, res) => {
+  res.status(200).json({
+    status: 'ok',
+    message: 'Server is running',
+    time: new Date().toISOString(),
+  });
+});
+
+// 6. Basic rate limiting to protect auth and API endpoints
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 100,
@@ -78,48 +89,50 @@ const apiLimiter = rateLimit({
 app.use('/auth', authLimiter);
 app.use('/api', apiLimiter);
 
-// 6. Attach Socket.io to the same HTTP server with cookie-compatible CORS
-const io = new Server(httpServer, {
+// 7. Attach Socket.io to the same HTTP server with cookie-compatible CORS
+const io = new Server(server, {
   cors: {
     origin: clientUrl,
     credentials: true,
   },
 });
 
-// Store io on app so REST routes (e.g., PATCH /api/messages/seen/:userId) can emit events
+// Store io on app so REST routes can emit real-time events
 app.set('io', io);
 initializeSocket(io);
 
-// 7. Routes
-app.get('/health', (req, res) => {
-  res.status(200).json({ success: true, status: 'ok' });
-});
-
+// 8. Auth & API Routes
 app.use('/auth', authRoutes);
 app.use('/api', apiRoutes);
 
-// 8. 404 & Central Error Handler (must be registered after all routes)
+// 9. 404 & Central Error Handler (must be registered after all routes)
 app.use(notFound);
 app.use(errorHandler);
 
-// 9. Connect to MongoDB and start the shared HTTP + Socket.io server
+// 10. Connect to MongoDB first, then start the HTTP + Socket.io server
 const PORT = process.env.PORT || 5000;
 
 const startServer = async () => {
   if (!process.env.JWT_SECRET) {
-    console.error('Missing JWT_SECRET in .env file.');
+    console.error('Missing JWT_SECRET environment variable.');
     process.exit(1);
   }
   if (!process.env.MONGO_URI) {
-    console.error('Missing MONGO_URI in .env file.');
+    console.error('Missing MONGO_URI environment variable.');
     process.exit(1);
   }
 
-  await connectDB();
+  try {
+    await connectDB();
+    console.log('MongoDB connected');
 
-  httpServer.listen(PORT, () => {
-    console.log(`Server listening on http://localhost:${PORT} (${process.env.NODE_ENV || 'development'})`);
-  });
+    server.listen(PORT, () => {
+      console.log(`Server is running on port ${PORT}`);
+    });
+  } catch (error) {
+    console.error('MongoDB connection error:', error.message);
+    process.exit(1);
+  }
 };
 
 startServer();
