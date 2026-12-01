@@ -2,7 +2,8 @@ const mongoose = require('mongoose');
 const Group = require('../models/Group');
 const User = require('../models/User');
 const Message = require('../models/Message');
-const { assertCanChat, getBlockBetween } = require('./relationship');
+const { assertCanChat, getBlockBetween, getBlockedUserIdsFor } = require('./relationship');
+const { formatUserForViewer, getAcceptedContactIdSet } = require('./privacy');
 
 const getGroupRoomName = (groupId) => `group:${groupId.toString()}`;
 
@@ -65,9 +66,54 @@ const isUserGroupMember = async (groupId, userId) => {
  */
 const populateGroupById = (groupId) =>
   Group.findById(groupId)
-    .populate('members.user', 'name email avatar createdAt')
-    .populate('createdBy', 'name email avatar')
+    .populate('members.user', 'name username bio email avatar lastSeen settings createdAt')
+    .populate('createdBy', 'name username bio email avatar lastSeen settings')
     .lean();
+
+/**
+ * Applies viewer privacy rules (profilePhoto, lastSeen, onlineStatus, blocks)
+ * to all populated user objects inside a group (and optional lastMessage.sender).
+ */
+const sanitizeGroupForViewer = async (group, viewerUserId) => {
+  if (!group) return null;
+  const viewerIdStr = viewerUserId.toString();
+
+  const [contactSet, blockedIds] = await Promise.all([
+    getAcceptedContactIdSet(viewerUserId),
+    getBlockedUserIdsFor(viewerUserId),
+  ]);
+  const blockedSet = new Set(blockedIds);
+
+  const sanitizeUser = (u) => {
+    if (!u || !u._id) return u;
+    const uid = u._id.toString();
+    if (uid === viewerIdStr) {
+      return formatUserForViewer(u, { isSelf: true });
+    }
+    return formatUserForViewer(u, {
+      isContact: contactSet.has(uid),
+      isBlocked: blockedSet.has(uid),
+    });
+  };
+
+  const sanitized = {
+    ...group,
+    createdBy: sanitizeUser(group.createdBy),
+    members: (group.members || []).map((m) => ({
+      ...m,
+      user: sanitizeUser(m.user),
+    })),
+  };
+
+  if (group.lastMessage && group.lastMessage.sender) {
+    sanitized.lastMessage = {
+      ...group.lastMessage,
+      sender: sanitizeUser(group.lastMessage.sender),
+    };
+  }
+
+  return sanitized;
+};
 
 /**
  * Validates and deduplicates candidate member IDs:
@@ -156,6 +202,7 @@ module.exports = {
   assertGroupAdmin,
   isUserGroupMember,
   populateGroupById,
+  sanitizeGroupForViewer,
   resolveValidNewMembers,
   createSystemMessageAndEmit,
 };

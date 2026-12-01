@@ -4,9 +4,14 @@ const Message = require('../models/Message');
 const User = require('../models/User');
 const Group = require('../models/Group');
 const { verifyTokenAndGetUser } = require('../middleware/authMiddleware');
-const { canUsersChat } = require('../utils/relationship');
+const { canUsersChat, getBlockedUserIdsFor } = require('../utils/relationship');
 const { validateOutgoingMessageContent } = require('../utils/mediaValidation');
 const { getGroupRoomName, isUserGroupMember } = require('../utils/groupHelpers');
+const {
+  normalizeSettings,
+  canViewerSeeField,
+  getAcceptedContactIdSet,
+} = require('../utils/privacy');
 
 // Tracks active socket connections per userId: Map<string, Set<string>>
 // Using a Set handles multiple open browser tabs per user accurately.
@@ -20,6 +25,86 @@ const isValidTargetUserId = (targetId, ownUserId) =>
   typeof targetId === 'string' &&
   mongoose.Types.ObjectId.isValid(targetId) &&
   targetId !== ownUserId;
+
+/**
+ * Broadcasts user:online or user:offline for targetUserId to every currently
+ * connected viewer strictly according to targetUserId's privacy.onlineStatus
+ * and block rules.
+ */
+const syncUserPresence = async (io, targetUserId) => {
+  if (!io || !targetUserId) return;
+  const targetIdStr = targetUserId.toString();
+
+  try {
+    const [targetUser, contactSet, blockedIds] = await Promise.all([
+      User.findById(targetIdStr).select('settings').lean(),
+      getAcceptedContactIdSet(targetIdStr),
+      getBlockedUserIdsFor(targetIdStr),
+    ]);
+
+    const blockedSet = new Set(blockedIds);
+    const isOnline =
+      onlineUsers.has(targetIdStr) && onlineUsers.get(targetIdStr).size > 0;
+    const onlineSetting = normalizeSettings(targetUser?.settings).privacy.onlineStatus;
+
+    for (const viewerId of onlineUsers.keys()) {
+      if (viewerId === targetIdStr) continue;
+      const canSee =
+        isOnline &&
+        canViewerSeeField(
+          onlineSetting,
+          contactSet.has(viewerId),
+          blockedSet.has(viewerId)
+        );
+      io.to(viewerId).emit(canSee ? 'user:online' : 'user:offline', {
+        userId: targetIdStr,
+      });
+    }
+  } catch (err) {
+    console.error('Failed to sync user presence:', err.message);
+  }
+};
+
+/**
+ * Sends the initial filtered online-user list to a newly connected socket,
+ * respecting each online user's onlineStatus privacy setting and blocks.
+ */
+const sendFilteredOnlineList = async (socket, viewerId) => {
+  try {
+    const candidateIds = Array.from(onlineUsers.keys()).filter(
+      (id) => id !== viewerId
+    );
+    if (candidateIds.length === 0) {
+      socket.emit('users:online_list', []);
+      return;
+    }
+
+    const [viewerContacts, viewerBlockedIds, onlineUserDocs] = await Promise.all([
+      getAcceptedContactIdSet(viewerId),
+      getBlockedUserIdsFor(viewerId),
+      User.find({ _id: { $in: candidateIds } }).select('settings').lean(),
+    ]);
+
+    const blockedSet = new Set(viewerBlockedIds);
+    const visibleOnlineIds = onlineUserDocs
+      .filter((doc) => {
+        const uid = doc._id.toString();
+        const onlineSetting = normalizeSettings(doc.settings).privacy.onlineStatus;
+        return canViewerSeeField(
+          onlineSetting,
+          viewerContacts.has(uid),
+          blockedSet.has(uid)
+        );
+      })
+      .map((doc) => doc._id.toString());
+
+    if (socket.connected) {
+      socket.emit('users:online_list', visibleOnlineIds);
+    }
+  } catch (err) {
+    console.error('Failed to send online list:', err.message);
+  }
+};
 
 /**
  * Registers Socket.io authentication middleware and real-time chat events.
@@ -67,12 +152,12 @@ const initializeSocket = (io) => {
     }
     onlineUsers.get(userId).add(socket.id);
 
-    // Send the full list of currently online user IDs to this newly connected socket
-    socket.emit('users:online_list', Array.from(onlineUsers.keys()));
+    // Send filtered list of currently online users according to their privacy settings
+    sendFilteredOnlineList(socket, userId);
 
-    // Broadcast "user:online" to other users only when their first tab connects
     if (isFirstConnection) {
-      socket.broadcast.emit('user:online', { userId });
+      User.updateOne({ _id: userId }, { $set: { lastSeen: new Date() } }).catch(() => {});
+      syncUserPresence(io, userId);
     }
 
     // 3. Real-time 1-to-1 messaging ("message:send" -> save to DB -> "message:receive")
@@ -181,7 +266,7 @@ const initializeSocket = (io) => {
           seen: false,
         });
 
-        await savedMessage.populate('sender', 'name email avatar');
+        await savedMessage.populate('sender', 'name username email avatar');
         const messageData = savedMessage.toObject();
 
         io.to(getGroupRoomName(groupId)).emit('group:message:receive', messageData);
@@ -279,13 +364,16 @@ const initializeSocket = (io) => {
 
       userSockets.delete(socket.id);
 
-      // Only emit "user:offline" when the user's last active tab disconnects
+      // Only emit "user:offline" and update lastSeen when the last active tab disconnects
       if (userSockets.size === 0) {
         onlineUsers.delete(userId);
-        io.emit('user:offline', { userId });
+        User.updateOne({ _id: userId }, { $set: { lastSeen: new Date() } }).catch(() => {});
+        syncUserPresence(io, userId);
       }
     });
   });
 };
+
+initializeSocket.syncUserPresence = syncUserPresence;
 
 module.exports = initializeSocket;

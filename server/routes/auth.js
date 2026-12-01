@@ -4,7 +4,8 @@ const jwt = require('jsonwebtoken');
 
 const router = express.Router();
 
-const getClientUrl = () => process.env.CLIENT_URL || 'http://localhost:5173';
+const getClientUrl = () =>
+  (process.env.CLIENT_URL || 'http://localhost:5173').replace(/\/+$/, '');
 
 /**
  * Shared cookie configuration used when setting AND clearing the JWT cookie.
@@ -33,13 +34,42 @@ router.get(
 );
 
 // @route   GET /auth/google/callback
-// @desc    Handles Google's redirect, verifies CSRF state, issues JWT in httpOnly cookie
+// @desc    Handles Google's redirect, verifies CSRF state, logs failures safely, issues JWT cookie
 router.get(
   '/google/callback',
-  passport.authenticate('google', {
-    session: false,
-    failureRedirect: `${getClientUrl()}/login?error=oauth_failed`,
-  }),
+  (req, res, next) => {
+    passport.authenticate('google', { session: false }, (err, user, info) => {
+      if (err || !user) {
+        // Safely extract Google OAuth error payload without ever logging secrets
+        let oauthDetails = null;
+        if (err?.oauthError?.data) {
+          try {
+            const parsed = JSON.parse(err.oauthError.data);
+            oauthDetails = {
+              error: parsed.error,
+              error_description: parsed.error_description,
+            };
+          } catch {
+            oauthDetails = String(err.oauthError.data).slice(0, 200);
+          }
+        }
+
+        console.error('[Google OAuth Failure]', {
+          message: err?.message || 'Authentication failed (no user returned)',
+          name: err?.name || null,
+          code: err?.code || null,
+          oauthStatus: err?.oauthError?.statusCode || null,
+          oauthDetails,
+          info: info?.message || info || null,
+        });
+
+        return res.redirect(`${getClientUrl()}/login?error=oauth_failed`);
+      }
+
+      req.user = user;
+      return next();
+    })(req, res, next);
+  },
   (req, res) => {
     // Sign a JWT containing only the user's MongoDB ID
     const token = jwt.sign({ id: req.user._id }, process.env.JWT_SECRET, {
@@ -52,7 +82,7 @@ router.get(
       maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
     });
 
-    // Clean up the temporary express-session used only for OAuth CSRF state check
+    // Clean up any temporary session used during handshake
     if (req.session) {
       const isProduction = process.env.NODE_ENV === 'production';
       req.session.destroy(() => {
@@ -60,7 +90,7 @@ router.get(
           path: '/',
           httpOnly: true,
           secure: isProduction,
-          sameSite: 'lax',
+          sameSite: isProduction ? 'none' : 'lax',
         });
         res.redirect(`${getClientUrl()}/chat`);
       });
@@ -81,3 +111,4 @@ router.post('/logout', (req, res) => {
 });
 
 module.exports = router;
+module.exports.getTokenCookieOptions = getTokenCookieOptions;

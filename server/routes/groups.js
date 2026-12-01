@@ -9,9 +9,15 @@ const {
   assertGroupMember,
   assertGroupAdmin,
   populateGroupById,
+  sanitizeGroupForViewer,
   resolveValidNewMembers,
   createSystemMessageAndEmit,
 } = require('../utils/groupHelpers');
+const { getBlockedUserIdsFor } = require('../utils/relationship');
+const {
+  formatUserForViewer,
+  getAcceptedContactIdSet,
+} = require('../utils/privacy');
 
 const router = express.Router();
 
@@ -142,8 +148,8 @@ router.get(
   '/',
   asyncHandler(async (req, res) => {
     const groups = await Group.find({ 'members.user': req.user._id })
-      .populate('members.user', 'name email avatar createdAt')
-      .populate('createdBy', 'name email avatar')
+      .populate('members.user', 'name username bio email avatar lastSeen settings createdAt')
+      .populate('createdBy', 'name username bio email avatar lastSeen settings')
       .lean();
 
     if (groups.length === 0) {
@@ -161,7 +167,7 @@ router.get(
     const lastDocs = lastMessagesAgg.map((item) => item.lastMessage);
     await User.populate(lastDocs, {
       path: 'sender',
-      select: 'name email avatar',
+      select: 'name username bio email avatar lastSeen settings',
     });
 
     const lastMessageByGroupId = new Map();
@@ -180,9 +186,13 @@ router.get(
         return bTime - aTime;
       });
 
+    const visibleGroups = await Promise.all(
+      enrichedGroups.map((g) => sanitizeGroupForViewer(g, req.user._id))
+    );
+
     res.status(200).json({
       success: true,
-      groups: enrichedGroups,
+      groups: visibleGroups,
     });
   })
 );
@@ -197,10 +207,11 @@ router.get(
 
     await assertGroupMember(id, req.user._id);
     const populatedGroup = await populateGroupById(id);
+    const sanitizedGroup = await sanitizeGroupForViewer(populatedGroup, req.user._id);
 
     res.status(200).json({
       success: true,
-      group: populatedGroup,
+      group: sanitizedGroup,
     });
   })
 );
@@ -601,22 +612,41 @@ router.get(
 
     const filter = { group: id };
 
-    const [totalMessages, messagesDesc] = await Promise.all([
+    const [totalMessages, messagesDesc, contactSet, blockedIds] = await Promise.all([
       Message.countDocuments(filter),
       Message.find(filter)
         .sort({ createdAt: -1, _id: -1 })
         .skip(skip)
         .limit(limit)
-        .populate('sender', 'name email avatar')
+        .populate('sender', 'name username bio email avatar lastSeen settings')
         .lean(),
+      getAcceptedContactIdSet(req.user._id),
+      getBlockedUserIdsFor(req.user._id),
     ]);
+
+    const myIdStr = req.user._id.toString();
+    const blockedSet = new Set(blockedIds);
+    const sanitizedMessages = messagesDesc.reverse().map((msg) => {
+      if (!msg.sender || !msg.sender._id) return msg;
+      const senderId = msg.sender._id.toString();
+      return {
+        ...msg,
+        sender:
+          senderId === myIdStr
+            ? formatUserForViewer(msg.sender, { isSelf: true })
+            : formatUserForViewer(msg.sender, {
+                isContact: contactSet.has(senderId),
+                isBlocked: blockedSet.has(senderId),
+              }),
+      };
+    });
 
     const totalPages = Math.ceil(totalMessages / limit) || 1;
     const hasMore = skip + messagesDesc.length < totalMessages;
 
     res.status(200).json({
       success: true,
-      messages: messagesDesc.reverse(),
+      messages: sanitizedMessages,
       pagination: {
         page,
         limit,

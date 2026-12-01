@@ -1,10 +1,13 @@
 const mongoose = require('mongoose');
 
+const PRIVACY_LEVELS = ['everyone', 'contacts', 'nobody'];
+
 const userSchema = new mongoose.Schema({
   name: {
     type: String,
     required: true,
     trim: true,
+    maxlength: 60,
   },
   email: {
     type: String,
@@ -12,6 +15,27 @@ const userSchema = new mongoose.Schema({
     unique: true,
     lowercase: true,
     trim: true,
+  },
+  // Optional unique username; sparse index keeps old users without a username working
+  username: {
+    type: String,
+    unique: true,
+    sparse: true,
+    lowercase: true,
+    trim: true,
+    minlength: 3,
+    maxlength: 20,
+    match: [
+      /^[a-z0-9_]+$/,
+      'Username can only contain lowercase letters, numbers, and underscores',
+    ],
+    default: undefined,
+  },
+  bio: {
+    type: String,
+    default: '',
+    trim: true,
+    maxlength: 150,
   },
   avatar: {
     type: String,
@@ -21,6 +45,38 @@ const userSchema = new mongoose.Schema({
     type: String,
     required: true,
     unique: true,
+  },
+  lastSeen: {
+    type: Date,
+    default: Date.now,
+  },
+  settings: {
+    theme: {
+      type: String,
+      enum: ['light', 'dark', 'system'],
+      default: 'dark',
+    },
+    notifications: {
+      sound: { type: Boolean, default: true },
+      preview: { type: Boolean, default: true },
+    },
+    privacy: {
+      lastSeen: {
+        type: String,
+        enum: PRIVACY_LEVELS,
+        default: 'everyone',
+      },
+      profilePhoto: {
+        type: String,
+        enum: PRIVACY_LEVELS,
+        default: 'everyone',
+      },
+      onlineStatus: {
+        type: String,
+        enum: PRIVACY_LEVELS,
+        default: 'everyone',
+      },
+    },
   },
   createdAt: {
     type: Date,

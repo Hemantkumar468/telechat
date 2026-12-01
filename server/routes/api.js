@@ -21,7 +21,10 @@ const {
   validateUploadedFile,
 } = require('../utils/mediaValidation');
 const { assertGroupMember } = require('../utils/groupHelpers');
+const { formatUserForViewer } = require('../utils/privacy');
+const { syncUserPresence } = require('../socket/socketHandler');
 const groupRoutes = require('./groups');
+const settingsRoutes = require('./settings');
 
 const router = express.Router();
 
@@ -80,21 +83,22 @@ const assertUploadTargetAllowed = async (myId, { receiverId, groupId }) => {
 // All /api routes below require a valid JWT cookie
 router.use(protect);
 
-// Mount group chat routes under /api/groups
+// Mount group chat and settings routes under /api
 router.use('/groups', groupRoutes);
+router.use('/', settingsRoutes);
 
 // @route   GET /api/me
-// @desc    Returns the currently authenticated user's profile
+// @desc    Returns the currently authenticated user's profile and settings
 router.get('/me', (req, res) => {
   res.status(200).json({
     success: true,
-    user: req.user,
+    user: formatUserForViewer(req.user, { isSelf: true }),
   });
 });
 
 // @route   GET /api/users?search=
 // @desc    Searches registered users excluding myself and anyone blocked either way,
-//          annotated with connection state ("none" | "outgoing_pending" | "incoming_pending" | "accepted")
+//          enforces privacy settings and annotates connection state
 router.get(
   '/users',
   asyncHandler(async (req, res) => {
@@ -114,11 +118,14 @@ router.get(
     if (searchQuery) {
       // Escape special regex characters to prevent malformed regex or ReDoS
       const escapedSearch = searchQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      filter.name = { $regex: escapedSearch, $options: 'i' };
+      filter.$or = [
+        { name: { $regex: escapedSearch, $options: 'i' } },
+        { username: { $regex: escapedSearch, $options: 'i' } },
+      ];
     }
 
     const users = await User.find(filter)
-      .select('name email avatar createdAt')
+      .select('name username bio email avatar lastSeen settings createdAt')
       .sort({ name: 1 })
       .lean();
 
@@ -160,8 +167,13 @@ router.get(
         }
       }
 
+      const formatted = formatUserForViewer(u, {
+        isContact: relationship === 'accepted',
+        isBlocked: false,
+      });
+
       return {
-        ...u,
+        ...formatted,
         relationship,
         requestId,
       };
@@ -175,7 +187,7 @@ router.get(
 );
 
 // @route   GET /api/contacts
-// @desc    Lists only accepted contacts for the sidebar chat list
+// @desc    Lists only accepted contacts with server-enforced privacy settings
 router.get(
   '/contacts',
   asyncHandler(async (req, res) => {
@@ -186,8 +198,8 @@ router.get(
       status: 'accepted',
       $or: [{ requester: req.user._id }, { recipient: req.user._id }],
     })
-      .populate('requester', 'name email avatar createdAt')
-      .populate('recipient', 'name email avatar createdAt')
+      .populate('requester', 'name username bio email avatar lastSeen settings createdAt')
+      .populate('recipient', 'name username bio email avatar lastSeen settings createdAt')
       .lean();
 
     const contacts = acceptedConnections
@@ -198,7 +210,7 @@ router.get(
           return null;
         }
         return {
-          ...partner,
+          ...formatUserForViewer(partner, { isContact: true, isBlocked: false }),
           connectionId: conn._id,
         };
       })
@@ -223,13 +235,16 @@ router.get(
       recipient: req.user._id,
       status: 'pending',
     })
-      .populate('requester', 'name email avatar createdAt')
+      .populate('requester', 'name username bio email avatar lastSeen settings createdAt')
       .sort({ createdAt: -1 })
       .lean();
 
-    const visibleRequests = requests.filter(
-      (r) => r.requester && !blockedSet.has(r.requester._id.toString())
-    );
+    const visibleRequests = requests
+      .filter((r) => r.requester && !blockedSet.has(r.requester._id.toString()))
+      .map((r) => ({
+        ...r,
+        requester: formatUserForViewer(r.requester, { isContact: false }),
+      }));
 
     res.status(200).json({
       success: true,
@@ -249,13 +264,16 @@ router.get(
       requester: req.user._id,
       status: 'pending',
     })
-      .populate('recipient', 'name email avatar createdAt')
+      .populate('recipient', 'name username bio email avatar lastSeen settings createdAt')
       .sort({ createdAt: -1 })
       .lean();
 
-    const visibleRequests = requests.filter(
-      (r) => r.recipient && !blockedSet.has(r.recipient._id.toString())
-    );
+    const visibleRequests = requests
+      .filter((r) => r.recipient && !blockedSet.has(r.recipient._id.toString()))
+      .map((r) => ({
+        ...r,
+        recipient: formatUserForViewer(r.recipient, { isContact: false }),
+      }));
 
     res.status(200).json({
       success: true,
@@ -305,14 +323,20 @@ router.post(
         .lean();
 
       if (io) {
+        const safeReq = {
+          ...populated,
+          requester: formatUserForViewer(populated.requester, { isContact: true }),
+          recipient: formatUserForViewer(populated.recipient, { isContact: true }),
+        };
         io.to(targetId).emit('request:accepted', {
-          request: populated,
-          contact: populated.recipient,
+          request: safeReq,
+          contact: safeReq.recipient,
         });
         io.to(myId).emit('request:accepted', {
-          request: populated,
-          contact: populated.requester,
+          request: safeReq,
+          contact: safeReq.requester,
         });
+        await Promise.all([syncUserPresence(io, myId), syncUserPresence(io, targetId)]);
       }
 
       return res.status(200).json({
@@ -413,20 +437,26 @@ router.patch(
     await connection.save();
 
     const populated = await Connection.findById(connection._id)
-      .populate('requester', 'name email avatar createdAt')
-      .populate('recipient', 'name email avatar createdAt')
+      .populate('requester', 'name username bio email avatar lastSeen settings createdAt')
+      .populate('recipient', 'name username bio email avatar lastSeen settings createdAt')
       .lean();
 
     const io = req.app.get('io');
     if (io) {
+      const safeReq = {
+        ...populated,
+        requester: formatUserForViewer(populated.requester, { isContact: true }),
+        recipient: formatUserForViewer(populated.recipient, { isContact: true }),
+      };
       io.to(requesterId).emit('request:accepted', {
-        request: populated,
-        contact: populated.recipient,
+        request: safeReq,
+        contact: safeReq.recipient,
       });
       io.to(myId).emit('request:accepted', {
-        request: populated,
-        contact: populated.requester,
+        request: safeReq,
+        contact: safeReq.requester,
       });
+      await Promise.all([syncUserPresence(io, myId), syncUserPresence(io, requesterId)]);
     }
 
     res.status(200).json({
@@ -578,6 +608,7 @@ router.post(
       const payload = { byUserId: myId, blockedUserId: targetId };
       io.to(targetId).emit('user:blocked', payload);
       io.to(myId).emit('user:blocked', payload);
+      await Promise.all([syncUserPresence(io, myId), syncUserPresence(io, targetId)]);
     }
 
     res.status(200).json({
@@ -611,6 +642,7 @@ router.delete(
       const payload = { byUserId: myId, unblockedUserId: targetId };
       io.to(targetId).emit('user:unblocked', payload);
       io.to(myId).emit('user:unblocked', payload);
+      await Promise.all([syncUserPresence(io, myId), syncUserPresence(io, targetId)]);
     }
 
     res.status(200).json({
