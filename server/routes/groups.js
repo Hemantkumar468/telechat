@@ -452,7 +452,7 @@ router.post(
       ]);
 
       if (io) {
-        io.to(roomName).emit('group:member:removed', {
+        io.to(roomName).to(myId).emit('group:member:removed', {
           groupId: id,
           userId: myId,
           left: true,
@@ -494,7 +494,7 @@ router.post(
     const populatedGroup = await populateGroupById(group._id);
 
     if (io) {
-      io.to(roomName).emit('group:member:removed', {
+      io.to(roomName).to(myId).emit('group:member:removed', {
         groupId: id,
         userId: myId,
         left: true,

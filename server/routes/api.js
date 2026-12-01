@@ -712,14 +712,17 @@ router.patch(
   })
 );
 
-// @route   POST /api/upload?receiverId=
+// @route   POST /api/upload?receiverId=  OR  ?groupId=
 // @desc    Validates file MIME/size/permissions and performs signed upload to Cloudinary
 router.post(
   '/upload',
   asyncHandler(async (req, res, next) => {
-    // Reject unauthorized/blocked uploads BEFORE multer buffers bytes into memory
-    if (req.query.receiverId) {
-      await assertUploadReceiverAllowed(req.user._id, req.query.receiverId);
+    // Reject unauthorized/blocked/non-member uploads BEFORE multer buffers bytes into memory
+    if (req.query.receiverId || req.query.groupId) {
+      await assertUploadTargetAllowed(req.user._id, {
+        receiverId: req.query.receiverId,
+        groupId: req.query.groupId,
+      });
     }
     next();
   }),
@@ -733,8 +736,10 @@ router.post(
     }
 
     const receiverId = req.query.receiverId || req.body?.receiverId;
-    if (!req.query.receiverId) {
-      await assertUploadReceiverAllowed(req.user._id, receiverId);
+    const groupId = req.query.groupId || req.body?.groupId;
+
+    if (!req.query.receiverId && !req.query.groupId) {
+      await assertUploadTargetAllowed(req.user._id, { receiverId, groupId });
     }
 
     const { category, resourceType, sanitizedName, mimeType, size } =

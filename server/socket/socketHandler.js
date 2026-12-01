@@ -2,9 +2,11 @@ const cookie = require('cookie');
 const mongoose = require('mongoose');
 const Message = require('../models/Message');
 const User = require('../models/User');
+const Group = require('../models/Group');
 const { verifyTokenAndGetUser } = require('../middleware/authMiddleware');
 const { canUsersChat } = require('../utils/relationship');
-const { validateSocketMediaPayload } = require('../utils/mediaValidation');
+const { validateOutgoingMessageContent } = require('../utils/mediaValidation');
+const { getGroupRoomName, isUserGroupMember } = require('../utils/groupHelpers');
 
 // Tracks active socket connections per userId: Map<string, Set<string>>
 // Using a Set handles multiple open browser tabs per user accurately.
@@ -43,8 +45,20 @@ const initializeSocket = (io) => {
   io.on('connection', (socket) => {
     const userId = socket.userId;
 
-    // Join a private room named by this user's MongoDB ID
+    // Join personal room for 1-to-1 events and live room management
     socket.join(userId);
+
+    // Join all group rooms ("group:<id>") that this user belongs to
+    Group.find({ 'members.user': userId })
+      .select('_id')
+      .lean()
+      .then((groups) => {
+        if (!socket.connected) return;
+        groups.forEach((g) => socket.join(getGroupRoomName(g._id)));
+      })
+      .catch((err) => {
+        console.error('Failed to join user group rooms:', err.message);
+      });
 
     // Track online status across multiple tabs
     const isFirstConnection = !onlineUsers.has(userId);
@@ -71,7 +85,7 @@ const initializeSocket = (io) => {
 
         // Security: senderId ALWAYS comes from the verified JWT, never from payload
         const senderId = userId;
-        const { receiverId, text, type = 'text', file } = payload;
+        const { receiverId } = payload;
 
         if (!isValidTargetUserId(receiverId, senderId)) {
           return ack({
@@ -80,33 +94,11 @@ const initializeSocket = (io) => {
           });
         }
 
-        if (!['text', 'image', 'video', 'document'].includes(type)) {
-          return ack({ success: false, message: 'Invalid message type' });
-        }
-
-        const trimmedText = typeof text === 'string' ? text.trim() : '';
-
-        if (type === 'text') {
-          if (!trimmedText || trimmedText.length > 4000) {
-            return ack({
-              success: false,
-              message: 'Message text must be between 1 and 4000 characters',
-            });
-          }
-        } else if (trimmedText.length > 1000) {
-          return ack({
-            success: false,
-            message: 'Media caption must be 1000 characters or less',
-          });
-        }
-
-        let validatedFile;
-        if (type !== 'text') {
-          try {
-            validatedFile = validateSocketMediaPayload(type, file);
-          } catch (mediaErr) {
-            return ack({ success: false, message: mediaErr.message });
-          }
+        let validatedContent;
+        try {
+          validatedContent = validateOutgoingMessageContent(payload);
+        } catch (contentErr) {
+          return ack({ success: false, message: contentErr.message });
         }
 
         const receiverExists = await User.exists({ _id: receiverId });
@@ -128,9 +120,9 @@ const initializeSocket = (io) => {
         const savedMessage = await Message.create({
           sender: senderId,
           receiver: receiverId,
-          type,
-          text: trimmedText,
-          ...(validatedFile && { file: validatedFile }),
+          type: validatedContent.type,
+          text: validatedContent.text,
+          ...(validatedContent.file && { file: validatedContent.file }),
           seen: false,
         });
 
@@ -147,7 +139,81 @@ const initializeSocket = (io) => {
       }
     });
 
-    // 4. Typing indicators
+    // 4. Real-time Group messaging ("group:message:send" -> save to DB -> "group:message:receive")
+    socket.on('group:message:send', async (payload, callback) => {
+      const ack = typeof callback === 'function' ? callback : () => {};
+      try {
+        if (!payload || typeof payload !== 'object') {
+          return ack({ success: false, message: 'Invalid group message payload' });
+        }
+
+        const senderId = userId;
+        const { groupId } = payload;
+
+        if (typeof groupId !== 'string' || !mongoose.Types.ObjectId.isValid(groupId)) {
+          return ack({ success: false, message: 'Valid groupId is required' });
+        }
+
+        let validatedContent;
+        try {
+          validatedContent = validateOutgoingMessageContent(payload);
+        } catch (contentErr) {
+          return ack({ success: false, message: contentErr.message });
+        }
+
+        // Re-check group membership in MongoDB (handles removed/left users still connected)
+        const isMember = await isUserGroupMember(groupId, senderId);
+        if (!isMember) {
+          return ack({
+            success: false,
+            statusCode: 403,
+            message: 'You are not a member of this group',
+          });
+        }
+
+        // Save to MongoDB BEFORE emitting to group room
+        const savedMessage = await Message.create({
+          sender: senderId,
+          group: groupId,
+          type: validatedContent.type,
+          text: validatedContent.text,
+          ...(validatedContent.file && { file: validatedContent.file }),
+          seen: false,
+        });
+
+        await savedMessage.populate('sender', 'name email avatar');
+        const messageData = savedMessage.toObject();
+
+        io.to(getGroupRoomName(groupId)).emit('group:message:receive', messageData);
+
+        return ack({ success: true, message: messageData });
+      } catch (error) {
+        console.error('Socket group:message:send error:', error.message);
+        return ack({ success: false, message: 'Failed to send group message' });
+      }
+    });
+
+    // 5. Group typing indicators
+    socket.on('group:typing', async (payload) => {
+      const groupId = payload?.groupId;
+      if (typeof groupId !== 'string' || !mongoose.Types.ObjectId.isValid(groupId)) {
+        return;
+      }
+
+      const isMember = await isUserGroupMember(groupId, userId);
+      if (!isMember) return;
+
+      const isTyping = payload?.isTyping === undefined ? true : Boolean(payload.isTyping);
+
+      socket.to(getGroupRoomName(groupId)).emit('group:typing', {
+        groupId,
+        userId,
+        userName: socket.user.name,
+        isTyping,
+      });
+    });
+
+    // 6. 1-to-1 Typing indicators
     socket.on('typing:start', async (payload) => {
       const receiverId = payload?.receiverId;
       if (!isValidTargetUserId(receiverId, userId)) return;
@@ -168,7 +234,7 @@ const initializeSocket = (io) => {
       io.to(receiverId).emit('typing:stop', { senderId: userId });
     });
 
-    // 5. Real-time "seen" receipts when a user views incoming messages
+    // 7. Real-time "seen" receipts when a user views incoming 1-to-1 messages
     socket.on('message:seen', async (payload, callback) => {
       const ack = typeof callback === 'function' ? callback : () => {};
       try {
@@ -206,7 +272,7 @@ const initializeSocket = (io) => {
       }
     });
 
-    // 6. Disconnect handling
+    // 8. Disconnect handling
     socket.on('disconnect', () => {
       const userSockets = onlineUsers.get(userId);
       if (!userSockets) return;

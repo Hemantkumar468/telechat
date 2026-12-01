@@ -22,11 +22,35 @@ const messageSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
     default: undefined,
+    required: [
+      function requireReceiverOrGroup() {
+        return !this.group;
+      },
+      'Message must target either a receiver or a group',
+    ],
+    validate: {
+      validator: function validateNoGroupWithReceiver() {
+        return !(this.receiver && this.group);
+      },
+      message: 'Message cannot have both receiver and group',
+    },
   },
   group: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Group',
     default: undefined,
+    required: [
+      function requireGroupOrReceiver() {
+        return !this.receiver;
+      },
+      'Message must target either a receiver or a group',
+    ],
+    validate: {
+      validator: function validateNoReceiverWithGroup() {
+        return !(this.receiver && this.group);
+      },
+      message: 'Message cannot have both receiver and group',
+    },
   },
   type: {
     type: String,
@@ -53,17 +77,8 @@ const messageSchema = new mongoose.Schema({
   },
 });
 
-// Enforce (receiver XOR group) and valid content for the message type
-messageSchema.pre('validate', function validateMessage(next) {
-  const hasReceiver = Boolean(this.receiver);
-  const hasGroup = Boolean(this.group);
-
-  if (hasReceiver === hasGroup) {
-    return next(
-      new Error('Message must target either a receiver or a group, never both or neither')
-    );
-  }
-
+// Enforce valid content for the message type (runs on validate() / save())
+messageSchema.pre('validate', function validateMessageContent(next) {
   if (this.type === 'text' || this.type === 'system') {
     if (!this.text || !this.text.trim()) {
       return next(new Error(`Message text is required for ${this.type} messages`));
@@ -71,7 +86,6 @@ messageSchema.pre('validate', function validateMessage(next) {
   } else if (!this.file || !this.file.url || !this.file.publicId) {
     return next(new Error('File metadata (url, publicId) is required for media messages'));
   }
-
   return next();
 });
 
