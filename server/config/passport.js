@@ -10,7 +10,7 @@ passport.use(
       clientSecret: process.env.GOOGLE_CLIENT_SECRET,
       callbackURL: process.env.GOOGLE_CALLBACK_URL || '/auth/google/callback',
       scope: ['profile', 'email'],
-      proxy: true, // Trust Render/Netlify reverse proxy headers
+      proxy: true, // Trust Render reverse proxy headers
       // Use HMAC-signed + sameSite:'lax' state store for CSRF protection
       store: oauthStateStore,
     },
@@ -25,12 +25,13 @@ passport.use(
         const name =
           profile?.displayName || (email ? email.split('@')[0] : 'Google User');
 
-        if (!email) {
-          console.error('[Passport GoogleStrategy Error] Google profile returned no email', {
-            googleId,
+        if (!email || !googleId) {
+          console.error('[Passport GoogleStrategy Error]', {
+            message: 'Google profile is missing a required account field.',
+            code: null,
           });
           return done(
-            new Error('Google account did not return an email address.'),
+            new Error('Google profile is missing a required account field.'),
             null
           );
         }
@@ -62,9 +63,8 @@ passport.use(
         return done(null, user);
       } catch (error) {
         console.error('[Passport GoogleStrategy Error]', {
-          name: error?.name,
-          code: error?.code,
-          message: error?.message,
+          message: error?.message || 'Google account lookup failed.',
+          code: error?.code || null,
         });
         return done(error, null);
       }

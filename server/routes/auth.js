@@ -17,8 +17,8 @@ const getTokenCookieOptions = () => {
   return {
     httpOnly: true, // Prevents JavaScript (XSS) from reading the JWT
     secure: isProduction, // Must be true over HTTPS in production
-    // Same-origin Netlify proxy avoids third-party cookie blocking on iPhone Safari / Android Chrome
-    sameSite: 'lax',
+    // Frontend and API are on different domains in production, so cross-site fetches need None.
+    sameSite: isProduction ? 'none' : 'lax',
     path: '/',
   };
 };
@@ -40,27 +40,9 @@ router.get(
   (req, res, next) => {
     passport.authenticate('google', { session: false }, (err, user, info) => {
       if (err || !user) {
-        // Safely extract Google OAuth error payload without ever logging secrets
-        let oauthDetails = null;
-        if (err?.oauthError?.data) {
-          try {
-            const parsed = JSON.parse(err.oauthError.data);
-            oauthDetails = {
-              error: parsed.error,
-              error_description: parsed.error_description,
-            };
-          } catch {
-            oauthDetails = String(err.oauthError.data).slice(0, 200);
-          }
-        }
-
-        console.error('[Google OAuth Failure]', {
-          message: err?.message || 'Authentication failed (no user returned)',
-          name: err?.name || null,
+        console.error('[Google OAuth failure]', {
+          message: err?.message || info?.message || 'Authentication failed (no user returned)',
           code: err?.code || null,
-          oauthStatus: err?.oauthError?.statusCode || null,
-          oauthDetails,
-          info: info?.message || info || null,
         });
 
         return res.redirect(`${getClientUrl()}/login?error=oauth_failed`);
@@ -90,7 +72,7 @@ router.get(
           path: '/',
           httpOnly: true,
           secure: isProduction,
-          sameSite: 'lax',
+          sameSite: isProduction ? 'none' : 'lax',
         });
         res.redirect(`${getClientUrl()}/chat`);
       });
