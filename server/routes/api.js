@@ -1360,6 +1360,8 @@ router.get(
         return {
           _id: callDoc._id.toString(),
           callId: callDoc._id.toString(),
+          callerId: callerIdStr,
+          calleeId: calleeIdStr,
           direction: isOutgoing ? 'outgoing' : 'incoming',
           type: callDoc.type,
           status: normalizedStatus,

@@ -228,12 +228,13 @@ const sendIncomingCallPushNotification = async ({
     if (subscriptions.length === 0) return;
 
     const typeLabel = callType === 'video' ? 'video call' : 'voice call';
+    const senderLabel = callerName || 'TeleChat user';
     const title = missed
-      ? `Missed ${typeLabel} from ${callerName || 'TeleChat user'}`
-      : `Incoming ${typeLabel}`;
+      ? `Missed ${typeLabel} from ${senderLabel}`
+      : `Incoming call from ${senderLabel}`;
     const body = missed
       ? 'Tap to view call history on TeleChat.'
-      : `${callerName || 'Someone'} is calling you on TeleChat.`;
+      : `Incoming ${typeLabel} — tap to open TeleChat and answer.`;
 
     const payload = {
       type: missed ? 'missed_call' : 'incoming_call',

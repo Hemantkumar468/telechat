@@ -8,9 +8,9 @@ const { hydrateAvatarUrls } = require('../utils/s3Media');
 const { sendIncomingCallPushNotification } = require('../utils/webPush');
 const { ERROR_CODES } = require('../utils/AppError');
 
-// Single authoritative server ring timeout: 10 seconds
-const RING_TIMEOUT_MS = 10000;
-// Short grace period so transient socket reconnects do not drop active calls
+// Single authoritative server ring timeout: 20 seconds
+const RING_TIMEOUT_MS = 20000;
+// Short grace period so transient socket reconnects do not drop ongoing calls
 const DISCONNECT_GRACE_MS = 8000;
 const CALL_TYPES = new Set(['audio', 'video']);
 const MAX_SDP_BYTES = 64 * 1024;
@@ -52,8 +52,12 @@ const canUsersCall = async (callerId, calleeId) => {
 
 const formatDurationShort = (seconds) => {
   const total = Math.max(0, Number(seconds) || 0);
-  const mins = Math.floor(total / 60);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
   const secs = total % 60;
+  if (hrs > 0) {
+    return `${hrs}h ${String(mins).padStart(2, '0')}m`;
+  }
   return `${mins}:${String(secs).padStart(2, '0')}`;
 };
 
@@ -66,13 +70,13 @@ const buildCallSystemMessageText = (type, status, duration) => {
     return `${KindWord} call, ${formatDurationShort(duration)}`;
   }
   if (status === 'declined' || status === 'rejected') {
-    return 'Declined';
+    return 'Declined call';
   }
   if (status === 'cancelled') {
-    return 'Cancelled';
+    return 'Cancelled call';
   }
   if (status === 'busy') {
-    return 'Missed ' + kindWord + ' call';
+    return 'Busy';
   }
   return `Missed ${kindWord} call`;
 };
@@ -141,7 +145,7 @@ const loadParticipantSummaries = async (callerId, calleeId) => {
 
 /**
  * Inserts a WhatsApp-style call log system message into the 1-to-1 chat
- * and emits it live to both participants (respecting contact/block state).
+ * and emits it live to both participants (respecting contact/block rules).
  */
 const createCallSystemMessageAndEmit = async (
   io,
@@ -151,7 +155,8 @@ const createCallSystemMessageAndEmit = async (
     const allowed = await canUsersChat(callerId, calleeId);
     if (!allowed.allowed) return null;
 
-    const text = buildCallSystemMessageText(type, status, duration);
+    const resolvedType = type === 'video' ? 'video' : 'audio';
+    const text = buildCallSystemMessageText(resolvedType, status, duration);
     const createdDoc = await Message.create({
       sender: callerId,
       receiver: calleeId,
@@ -161,7 +166,8 @@ const createCallSystemMessageAndEmit = async (
         callId,
         callerId,
         calleeId,
-        callType: type,
+        type: resolvedType,
+        callType: resolvedType,
         status,
         duration: Number(duration) || 0,
         startedAt: startedAt || new Date(),
@@ -180,7 +186,8 @@ const createCallSystemMessageAndEmit = async (
         callId: String(callId),
         callerId: callerId.toString(),
         calleeId: calleeId.toString(),
-        callType: type,
+        type: resolvedType,
+        callType: resolvedType,
         status,
         duration: Number(duration) || 0,
         startedAt: startedAt || createdDoc.createdAt,
@@ -289,7 +296,8 @@ const isCalleeReachable = async (io, calleeId, isUserOnline) => {
 };
 
 /**
- * Restores an in-flight call session if a user's socket blips and reconnects within the grace window.
+ * Delivers an active incoming call (with remaining ring time) when a callee connects or refreshes mid-ring,
+ * and seamlessly restores ongoing sessions if a socket blips and reconnects.
  */
 const handleSocketReconnect = (io, socket) => {
   const userId = socket?.userId;
@@ -315,12 +323,18 @@ const handleSocketReconnect = (io, socket) => {
       clearTimeout(session.calleeDisconnectTimer);
       session.calleeDisconnectTimer = null;
     }
+
     if (session.status === 'ringing') {
-      io.to(socket.id).emit('call:incoming', {
+      const remainingMs = Math.max(0, session.expiresAt - Date.now());
+      if (remainingMs <= 0) return;
+
+      const incomingPayload = {
         callId,
         callerId: session.callerId,
         type: session.type,
         caller: session.callerSummary,
+        expiresAt: session.expiresAt,
+        remainingMs,
         call: {
           _id: callId,
           callId,
@@ -330,7 +344,22 @@ const handleSocketReconnect = (io, socket) => {
           status: session.status,
           startedAt: session.startedAt,
         },
-      });
+      };
+
+      io.to(socket.id).emit('call:incoming', incomingPayload);
+
+      // Update caller from "Calling..." (waiting) to "Ringing..." once callee comes online
+      if (!session.calleeOnline) {
+        session.calleeOnline = true;
+        io.to(session.callerSocketId || session.callerId).emit('call:ringing', {
+          callId,
+          calleeId: session.calleeId,
+          type: session.type,
+          calleeOnline: true,
+          expiresAt: session.expiresAt,
+          remainingMs,
+        });
+      }
     } else if (session.status === 'ongoing') {
       session.calleeSocketId = socket.id;
     }
@@ -382,7 +411,7 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
     pendingCallSetupUsers.add(userId);
 
     try {
-      // Strictly verify accepted contact & no block in either direction on the server
+      // Server-enforced accepted contact & no-block check
       const access = await canUsersCall(userId, calleeId);
       if (!access.allowed) {
         return emitCallError(socket, ack, access.code, access.message);
@@ -403,7 +432,7 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
         calleeId
       );
 
-      // Busy check (callee is already ringing or on a call)
+      // Busy check (callee is already ringing or on a call) -> status: 'busy' immediately
       if (userActiveCall.has(calleeId) || pendingCallSetupUsers.has(calleeId)) {
         const now = new Date();
         const busyCall = await Call.create({
@@ -455,70 +484,11 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
         });
       }
 
-      // Offline / unavailable check (also checks Socket.io room so reconnects don't false-miss)
+      // Whether callee currently has an open socket or not, keep call in 'ringing' for the full 20 seconds
       const reachable = await isCalleeReachable(io, calleeId, isUserOnline);
-      if (!reachable || !socket.connected) {
-        const now = new Date();
-        const missedCall = await Call.create({
-          caller: userId,
-          callee: calleeId,
-          type,
-          status: 'missed',
-          endReason: 'unavailable',
-          startedAt: now,
-          endedAt: now,
-          duration: 0,
-        });
-
-        const serializedMissed = serializeCallDoc(
-          missedCall,
-          callerSummary,
-          calleeSummary
-        );
-
-        await createCallSystemMessageAndEmit(io, {
-          callId: serializedMissed.callId,
-          callerId: userId,
-          calleeId,
-          type,
-          status: 'missed',
-          duration: 0,
-          startedAt: now,
-          endedAt: now,
-        });
-
-        io.to(userId).emit('call:history:new', { call: serializedMissed });
-        io.to(calleeId).emit('call:history:new', { call: serializedMissed });
-
-        sendIncomingCallPushNotification({
-          calleeId,
-          callerId: userId,
-          callerName: callerSummary?.name || socket.user?.name,
-          callType: type,
-          callId: serializedMissed.callId,
-          missed: false,
-        }).catch(() => {});
-
-        const unavailPayload = {
-          callId: serializedMissed.callId,
-          calleeId,
-          type,
-          status: 'unavailable',
-          message: 'This person is offline right now.',
-          call: serializedMissed,
-        };
-
-        socket.emit('call:unavailable', unavailPayload);
-        return ack({
-          success: false,
-          status: 'unavailable',
-          message: unavailPayload.message,
-          call: serializedMissed,
-        });
-      }
-
-      // Create active ringing session
       const startedAt = new Date();
+      const expiresAt = startedAt.getTime() + RING_TIMEOUT_MS;
+
       const callDoc = await Call.create({
         caller: userId,
         callee: calleeId,
@@ -534,9 +504,11 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
         calleeId,
         callerSocketId: socket.id,
         calleeSocketId: null,
+        calleeOnline: reachable,
         type,
         status: 'ringing',
         startedAt,
+        expiresAt,
         answeredAt: null,
         finalized: false,
         callerSummary,
@@ -550,14 +522,14 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
       userActiveCall.set(userId, callId);
       userActiveCall.set(calleeId, callId);
 
-      // Server owns the single 10-second ring timeout
+      // Server owns the single 20-second ring timeout
       session.ringTimer = setTimeout(async () => {
         const liveSession = activeCalls.get(callId);
         if (!liveSession || liveSession.status !== 'ringing') return;
 
         await finalizeCallSession(io, liveSession, {
           status: 'missed',
-          endReason: 'timeout',
+          endReason: liveSession.calleeOnline ? 'timeout' : 'unavailable',
           eventName: 'call:missed',
         });
 
@@ -577,20 +549,40 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
         callId,
         calleeId,
         type,
+        calleeOnline: reachable,
+        expiresAt,
+        remainingMs: RING_TIMEOUT_MS,
         call: serialized,
       });
 
-      io.to(calleeId).emit('call:incoming', {
-        callId,
-        callerId: userId,
-        type,
-        caller: callerSummary,
-        call: serialized,
-      });
+      if (reachable) {
+        io.to(calleeId).emit('call:incoming', {
+          callId,
+          callerId: userId,
+          type,
+          caller: callerSummary,
+          expiresAt,
+          remainingMs: RING_TIMEOUT_MS,
+          call: serialized,
+        });
+      } else {
+        // Callee has no connected socket: send background Web Push if subscribed and wait 20s for connection
+        sendIncomingCallPushNotification({
+          calleeId,
+          callerId: userId,
+          callerName: callerSummary?.name || socket.user?.name,
+          callType: type,
+          callId,
+          missed: false,
+        }).catch(() => {});
+      }
 
       return ack({
         success: true,
         callId,
+        calleeOnline: reachable,
+        expiresAt,
+        remainingMs: RING_TIMEOUT_MS,
         call: serialized,
       });
     } catch (error) {
@@ -622,7 +614,6 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
         );
       }
 
-      // Re-verify no block occurred while ringing
       const access = await canUsersCall(session.callerId, session.calleeId);
       if (!access.allowed) {
         await finalizeCallSession(io, session, {
@@ -641,6 +632,7 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
 
       session.status = 'ongoing';
       session.calleeSocketId = socket.id;
+      session.calleeOnline = true;
       session.answeredAt = new Date();
 
       await Call.updateOne(
@@ -660,7 +652,6 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
         answeredAt: session.answeredAt,
       });
 
-      // Dismiss ringing overlay on any other open browser tabs of the callee
       io.to(userId).except(socket.id).emit('call:handled', {
         callId,
         status: 'ongoing',
@@ -728,7 +719,6 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
       return ack({ success: false, code: ERROR_CODES.NOT_ALLOWED });
     }
 
-    // Update active participating socket cleanly if socket reconnected seamlessly
     if (isCaller) session.callerSocketId = socket.id;
     if (isCallee && session.status === 'ongoing' && !session.calleeSocketId) {
       session.calleeSocketId = socket.id;
@@ -868,8 +858,8 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
 };
 
 /**
- * Waits a brief reconnect grace window before terminating a call on socket disconnect
- * so temporary page/network drops do not cut calls after 1 second.
+ * Waits a brief reconnect grace window before terminating ongoing calls on socket disconnect.
+ * During 'ringing', a callee disconnecting/refreshing never cancels the 20s server ring timer.
  */
 const handleSocketDisconnect = async (io, socket, { isUserOnline }) => {
   const userId = socket?.userId;
@@ -884,21 +874,20 @@ const handleSocketDisconnect = async (io, socket, { isUserOnline }) => {
     return;
   }
 
+  // If callee refreshes/drops during ringing, keep the 20s ring timer running so they re-receive call:incoming on reconnect
+  if (session.calleeId === userId && session.status === 'ringing') {
+    return;
+  }
+
   const isCaller = session.callerId === userId && socket.id === session.callerSocketId;
   const isCalleeOngoing =
     session.calleeId === userId &&
     session.status === 'ongoing' &&
     socket.id === session.calleeSocketId;
-  const isCalleeRingingOffline =
-    session.calleeId === userId &&
-    session.status === 'ringing' &&
-    !isUserOnline(userId);
 
-  if (!isCaller && !isCalleeOngoing && !isCalleeRingingOffline) {
+  if (!isCaller && !isCalleeOngoing) {
     return;
   }
-
-  const graceMs = session.status === 'ongoing' ? DISCONNECT_GRACE_MS : 4000;
 
   if (session.callerId === userId) {
     if (session.callerDisconnectTimer) clearTimeout(session.callerDisconnectTimer);
@@ -914,7 +903,7 @@ const handleSocketDisconnect = async (io, socket, { isUserOnline }) => {
         endedBy: userId,
         eventName: wasOngoing ? 'call:end' : 'call:cancelled',
       });
-    }, graceMs);
+    }, DISCONNECT_GRACE_MS);
     return;
   }
 
@@ -924,14 +913,13 @@ const handleSocketDisconnect = async (io, socket, { isUserOnline }) => {
     if (!liveSession || liveSession.finalized) return;
     if (isUserOnline(userId)) return;
 
-    const wasOngoing = liveSession.status === 'ongoing';
     await finalizeCallSession(io, liveSession, {
-      status: wasOngoing ? 'answered' : 'missed',
-      endReason: wasOngoing ? 'disconnect' : 'unavailable',
+      status: 'answered',
+      endReason: 'disconnect',
       endedBy: userId,
-      eventName: wasOngoing ? 'call:end' : 'call:missed',
+      eventName: 'call:end',
     });
-  }, graceMs);
+  }, DISCONNECT_GRACE_MS);
 };
 
 /**

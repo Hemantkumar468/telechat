@@ -622,13 +622,20 @@ export const CallProvider = ({ children }) => {
         direction: 'outgoing',
         partner,
         isCaller: true,
+        calleeOnline: null,
         connectedAt: null,
       };
       activeCallRef.current = tempCall;
       setActiveCall(tempCall);
 
       socket.emit('call:start', { calleeId: partner._id, type: callType }, (ack) => {
-        if (sessionTokenRef.current !== token) return;
+        // If caller pressed Cancel while call:start ack was in flight, cancel immediately on the server
+        if (sessionTokenRef.current !== token) {
+          if (ack?.success && ack?.callId && socket.connected) {
+            socket.emit('call:cancel', { callId: ack.callId, reason: 'cancelled' });
+          }
+          return;
+        }
 
         if (!ack?.success) {
           const reasonMsg =
@@ -645,15 +652,18 @@ export const CallProvider = ({ children }) => {
           return;
         }
 
+        const calleeOnline = Boolean(ack.calleeOnline);
         const confirmed = {
           ...tempCall,
           callId: ack.callId,
+          calleeOnline,
+          expiresAt: ack.expiresAt || null,
         };
         activeCallRef.current = confirmed;
         setActiveCall(confirmed);
 
-        // Switch from "Calling..." to "Ringing..." and play ringback once server confirms ringing
-        if (callStateRef.current === 'calling') {
+        // Switch from "Calling..." to "Ringing..." + ringback once callee device is reachable
+        if (calleeOnline && callStateRef.current === 'calling') {
           setCallState('ringing');
           toneRef.current?.start('outgoing');
         }
@@ -945,14 +955,21 @@ export const CallProvider = ({ children }) => {
       }
     };
 
-    const handleCallRinging = ({ callId }) => {
+    const handleCallRinging = ({ callId, calleeOnline, expiresAt }) => {
       const current = activeCallRef.current;
       if (!current || !current.isCaller) return;
       if (!current.callId || current.callId === callId) {
-        const updated = { ...current, callId: callId || current.callId };
+        const isOnline = calleeOnline !== undefined ? Boolean(calleeOnline) : current.calleeOnline;
+        const updated = {
+          ...current,
+          callId: callId || current.callId,
+          calleeOnline: isOnline,
+          expiresAt: expiresAt || current.expiresAt || null,
+        };
         activeCallRef.current = updated;
         setActiveCall(updated);
-        if (callStateRef.current === 'calling') {
+
+        if (isOnline && callStateRef.current === 'calling') {
           setCallState('ringing');
           toneRef.current?.start('outgoing');
         }
@@ -1144,17 +1161,24 @@ export const CallProvider = ({ children }) => {
     const handleSocketDisconnect = () => {
       if (callStateRef.current === 'idle') return;
 
-      setCallState('reconnecting');
+      const isWaitingToRingOrAnswer =
+        callStateRef.current === 'calling' || callStateRef.current === 'ringing';
+
+      if (!isWaitingToRingOrAnswer) {
+        setCallState('reconnecting');
+      }
+
       if (socketDisconnectTimerRef.current) {
         clearTimeout(socketDisconnectTimerRef.current);
       }
+      const graceDuration = isWaitingToRingOrAnswer ? 22000 : SOCKET_DISCONNECT_GRACE_MS;
       socketDisconnectTimerRef.current = setTimeout(() => {
         socketDisconnectTimerRef.current = null;
         if (callStateRef.current !== 'idle' && !socket.connected) {
           cleanupCallResources({ bumpHistory: true });
           showToast('Call ended because your connection was lost.', { type: 'error' });
         }
-      }, SOCKET_DISCONNECT_GRACE_MS);
+      }, graceDuration);
     };
 
     socket.on('connect', handleSocketConnect);

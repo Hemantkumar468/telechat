@@ -15,6 +15,10 @@
   --accent-bright: #64b5f6;
   --online: #4dcd5e;
   --danger: #e53935;
+  --call-green: var(--online);
+  --call-red: #f87171;
+  --call-grey: var(--text-secondary);
+  --call-orange: #f59e0b;
 }
 
 * {
@@ -4106,11 +4110,51 @@ body {
 }
 
 .call-status-missed {
-  color: #f87171;
+  color: var(--call-red);
   font-weight: 600;
 }
 
-.call-chat-card {
+.call-dir-svg {
+  flex-shrink: 0;
+}
+
+/* Shared semantic call tones using CSS variables */
+.tone-green {
+  color: var(--call-green);
+}
+
+.tone-red {
+  color: var(--call-red);
+}
+
+.tone-grey {
+  color: var(--call-grey);
+}
+
+.tone-orange {
+  color: var(--call-orange);
+}
+
+/* Keep contact display name legible on Calls tab unless red missed alert */
+.call-history-name.tone-green,
+.call-history-name.tone-grey,
+.call-history-name.tone-orange {
+  color: var(--text-primary);
+}
+
+.call-history-name.tone-red {
+  color: var(--call-red);
+}
+
+.call-history-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+/* WhatsApp-style centered CallLogBubble inside chat */
+.call-log-bubble {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -4119,19 +4163,23 @@ body {
   width: 100%;
   max-width: 380px;
   margin: 0.45rem auto;
-  padding: 0.65rem 0.85rem;
+  padding: 0.65rem 0.8rem;
   border-radius: 14px;
-  background: rgba(23, 33, 43, 0.92);
+  background: rgba(23, 33, 43, 0.94);
   border: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
 }
 
-.call-chat-card.is-missed {
+.call-log-bubble.tone-red {
   border-color: rgba(248, 113, 113, 0.32);
   background: rgba(127, 29, 29, 0.16);
 }
 
-.call-chat-card-left {
+.call-log-bubble.tone-orange {
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.call-log-left {
   display: flex;
   align-items: center;
   gap: 0.65rem;
@@ -4139,74 +4187,98 @@ body {
   flex: 1;
 }
 
-.call-chat-icon {
-  width: 38px;
-  height: 38px;
+.call-log-type-badge {
+  width: 36px;
+  height: 36px;
   border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  background: rgba(42, 171, 238, 0.14);
-  color: #2aabee;
+  background: rgba(255, 255, 255, 0.07);
 }
 
-.call-chat-icon.incoming {
-  background: rgba(77, 205, 94, 0.14);
-  color: #4dcd5e;
+.call-log-type-badge.tone-green {
+  background: rgba(77, 205, 94, 0.15);
 }
 
-.call-chat-icon.missed {
+.call-log-type-badge.tone-red {
   background: rgba(248, 113, 113, 0.16);
-  color: #f87171;
 }
 
-.call-chat-info {
+.call-log-type-badge.tone-orange {
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.call-log-copy {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.15rem;
+  gap: 0.12rem;
 }
 
-.call-chat-title {
+.call-log-status-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
   font-size: 0.88rem;
   font-weight: 600;
-  color: var(--text-primary);
+  min-width: 0;
+}
+
+.call-log-status-line span {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.call-chat-title.missed {
-  color: #f87171;
-}
-
-.call-chat-time {
-  font-size: 0.75rem;
+.call-log-subline {
+  font-size: 0.74rem;
   color: var(--text-secondary);
 }
 
-.call-chat-back-btn {
-  min-height: 36px;
-  padding: 0.35rem 0.75rem;
-  border-radius: 999px;
-  border: 1px solid rgba(42, 171, 238, 0.45);
-  background: rgba(42, 171, 238, 0.14);
-  color: #64b5f6;
-  font-size: 0.78rem;
-  font-weight: 600;
-  cursor: pointer;
+.call-log-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
   flex-shrink: 0;
-  transition: background 0.15s, color 0.15s;
 }
 
-.call-chat-back-btn:hover:not(:disabled) {
+.call-log-time {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.call-log-callback-btn {
+  min-width: 40px;
+  min-height: 40px;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 1px solid rgba(42, 171, 238, 0.35);
+  background: rgba(42, 171, 238, 0.12);
+  color: #64b5f6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.call-log-callback-btn:hover:not(:disabled) {
   background: #2aabee;
   color: #ffffff;
   border-color: #2aabee;
 }
 
-.call-chat-back-btn:disabled {
-  opacity: 0.45;
+.call-log-callback-btn:focus-visible {
+  outline: 2px solid #2aabee;
+  outline-offset: 2px;
+}
+
+.call-log-callback-btn:disabled {
+  opacity: 0.38;
   cursor: not-allowed;
 }

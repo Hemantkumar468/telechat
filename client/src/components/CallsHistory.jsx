@@ -1,8 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useAuth } from '../context/AuthContext';
 import { useCall } from '../context/CallContext';
 import { useToast } from '../context/ToastContext';
 import { apiFetch } from '../utils/api';
 import { getCallPushStatus, subscribeToCallPush } from '../utils/pushNotifications';
+import {
+  formatCallDateGroupLabel,
+  resolveCallLogViewModel,
+} from '../utils/callLogFormat';
+import { CallDirectionArrow, CallTypeIcon } from './CallLogBubble';
 import Avatar from './Avatar';
 
 const FILTER_OPTIONS = [
@@ -12,63 +18,9 @@ const FILTER_OPTIONS = [
   { id: 'outgoing', label: 'Outgoing' },
 ];
 
-const formatShortDuration = (seconds) => {
-  const secs = Math.max(0, Number(seconds) || 0);
-  const mins = Math.floor(secs / 60);
-  const rem = secs % 60;
-  return `${mins}:${String(rem).padStart(2, '0')}`;
-};
-
-const formatCallTime = (isoDate) => {
-  if (!isoDate) return '';
-  return new Date(isoDate).toLocaleTimeString([], {
-    hour: 'numeric',
-    minute: '2-digit',
-  });
-};
-
-const formatDateGroupLabel = (isoDate) => {
-  if (!isoDate) return 'Earlier';
-  const date = new Date(isoDate);
-  const today = new Date();
-  if (date.toDateString() === today.toDateString()) return 'Today';
-
-  const yesterday = new Date();
-  yesterday.setDate(today.getDate() - 1);
-  if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
-
-  return date.toLocaleDateString([], {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-};
-
-const getOutcomeLabel = (call) => {
-  const isIncoming = call.direction === 'incoming';
-  const callKind = call.type === 'video' ? 'Video' : 'Voice';
-  const lowerKind = call.type === 'video' ? 'video' : 'voice';
-
-  if (call.status === 'answered' || call.status === 'completed') {
-    return `${callKind} call, ${formatShortDuration(call.duration)}`;
-  }
-  if (call.status === 'missed') {
-    return `Missed ${lowerKind} call`;
-  }
-  if (call.status === 'declined' || call.status === 'rejected') {
-    return isIncoming ? 'Declined' : 'Not answered';
-  }
-  if (call.status === 'cancelled') {
-    return 'Cancelled';
-  }
-  if (call.status === 'busy') {
-    return 'Busy';
-  }
-  return isIncoming ? 'Incoming' : 'Outgoing';
-};
-
 const CallsHistory = ({ onOpenChat }) => {
-  const { startCall, callHistoryRevision } = useCall();
+  const { user } = useAuth();
+  const { startCall, callState, callHistoryRevision } = useCall();
   const { showToast } = useToast();
 
   const [filter, setFilter] = useState('all');
@@ -83,7 +35,14 @@ const CallsHistory = ({ onOpenChat }) => {
     setLoading(true);
     try {
       const data = await apiFetch(`/api/calls?filter=${encodeURIComponent(filter)}&limit=60`);
-      setCalls(data.calls || []);
+      const seen = new Set();
+      const uniqueCalls = (data.calls || []).filter((entry) => {
+        const key = String(entry.callId || entry._id || '');
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      setCalls(uniqueCalls);
     } catch (error) {
       showToast(error, {
         type: 'error',
@@ -98,7 +57,7 @@ const CallsHistory = ({ onOpenChat }) => {
     loadCalls();
   }, [loadCalls, callHistoryRevision]);
 
-  // Offer optional background call alerts once when server VAPID keys are active
+  // Offer optional background call alerts when server VAPID keys are active
   useEffect(() => {
     let cancelled = false;
     getCallPushStatus().then((status) => {
@@ -133,7 +92,7 @@ const CallsHistory = ({ onOpenChat }) => {
     let currentLabel = null;
 
     calls.forEach((call) => {
-      const dateLabel = formatDateGroupLabel(call.startedAt);
+      const dateLabel = formatCallDateGroupLabel(call.startedAt);
       if (dateLabel !== currentLabel) {
         currentLabel = dateLabel;
         groups.push({ label: dateLabel, items: [call] });
@@ -195,13 +154,26 @@ const CallsHistory = ({ onOpenChat }) => {
 
               {group.items.map((call) => {
                 const partner = call.partner || { name: 'TeleChat User' };
-                const isIncoming = call.direction === 'incoming';
-                const isMissed =
-                  call.status === 'missed' ||
-                  (call.status === 'busy' && isIncoming);
+                const view = resolveCallLogViewModel(
+                  {
+                    callId: call.callId || call._id,
+                    type: call.type,
+                    callerId: call.callerId,
+                    direction: call.direction,
+                    status: call.status,
+                    startedAt: call.startedAt,
+                    duration: call.duration,
+                    partnerName: partner.name,
+                  },
+                  user?._id
+                );
 
                 return (
-                  <div key={call._id} className="call-history-row">
+                  <div
+                    key={call._id}
+                    className="call-history-row"
+                    aria-label={view.ariaLabel}
+                  >
                     <button
                       type="button"
                       className="call-history-main"
@@ -211,62 +183,37 @@ const CallsHistory = ({ onOpenChat }) => {
                       <Avatar user={partner} size={44} />
 
                       <div className="call-history-body">
-                        <div className={`call-history-name ${isMissed ? 'missed' : ''}`}>
+                        <div className={`call-history-name tone-${view.tone}`}>
                           {partner.name}
                         </div>
-                        <div className="call-history-meta">
-                          <span
-                            className={`call-dir-icon ${
-                              isMissed ? 'missed' : isIncoming ? 'incoming' : 'outgoing'
-                            }`}
-                            aria-hidden="true"
-                          >
-                            {isIncoming ? '↙' : '↗'}
-                          </span>
-                          <span className={isMissed ? 'call-status-missed' : ''}>
-                            {getOutcomeLabel(call)}
-                          </span>
-                        </div>
-                        <div className="call-history-time">
-                          {formatCallTime(call.startedAt)}
+                        <div className={`call-history-meta tone-${view.tone}`}>
+                          <CallDirectionArrow direction={view.direction} size={13} />
+                          <CallTypeIcon type={view.type} size={13} />
+                          <span>{view.text}</span>
                         </div>
                       </div>
                     </button>
 
-                    <div className="call-history-actions">
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        disabled={!call.canCallBack}
-                        onClick={() => startCall(partner, 'audio')}
-                        aria-label={`Voice call ${partner.name}`}
-                        title={
-                          call.canCallBack
-                            ? 'Voice call'
-                            : 'Calls only work with accepted contacts'
-                        }
-                      >
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                          <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
-                        </svg>
-                      </button>
+                    <div className="call-history-right">
+                      {view.timeLabel && (
+                        <span className="call-history-time">{view.timeLabel}</span>
+                      )}
 
                       <button
                         type="button"
-                        className="icon-btn"
-                        disabled={!call.canCallBack}
-                        onClick={() => startCall(partner, 'video')}
-                        aria-label={`Video call ${partner.name}`}
+                        className="call-log-callback-btn"
+                        disabled={!call.canCallBack || callState !== 'idle'}
+                        onClick={() => startCall(partner, view.type)}
+                        aria-label="Call back"
                         title={
                           call.canCallBack
-                            ? 'Video call'
+                            ? view.type === 'video'
+                              ? `Video call ${partner.name}`
+                              : `Voice call ${partner.name}`
                             : 'Calls only work with accepted contacts'
                         }
                       >
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                          <polygon points="23 7 16 12 23 17 23 7" />
-                          <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
-                        </svg>
+                        <CallTypeIcon type={view.type} size={18} />
                       </button>
                     </div>
                   </div>

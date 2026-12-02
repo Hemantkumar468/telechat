@@ -16,6 +16,7 @@ const callMetaSchema = new mongoose.Schema(
     callId: { type: mongoose.Schema.Types.ObjectId, ref: 'Call' },
     callerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     calleeId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    type: { type: String, enum: ['audio', 'video'], default: 'audio' },
     callType: { type: String, enum: ['audio', 'video'], default: 'audio' },
     status: { type: String, default: '' },
     duration: { type: Number, default: 0 },
