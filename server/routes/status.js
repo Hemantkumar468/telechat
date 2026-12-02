@@ -706,8 +706,128 @@ router.post(
   })
 );
 
+// @route   POST /api/status/:id/like
+// @desc    Toggles a like on a contact's active status and notifies the owner via "status:liked"
+router.post(
+  '/:id/like',
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const myId = req.user._id;
+    const myIdStr = myId.toString();
+
+    assertValidObjectId(id, 'status ID');
+
+    const { status, isOwner } = await assertCanViewStatus(id, myId);
+    if (isOwner) {
+      throw createHttpError(
+        400,
+        'You cannot like your own status.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
+    }
+
+    const ownerIdStr = status.owner.toString();
+    const now = new Date();
+    let liked = false;
+
+    // Try removing an existing like first; if none existed, add one atomically
+    let updated = await Status.findOneAndUpdate(
+      {
+        _id: status._id,
+        expiresAt: { $gt: now },
+        'likes.user': myId,
+      },
+      {
+        $pull: {
+          likes: { user: myId },
+        },
+      },
+      { new: true }
+    ).lean();
+
+    if (!updated) {
+      liked = true;
+      updated = await Status.findOneAndUpdate(
+        {
+          _id: status._id,
+          expiresAt: { $gt: now },
+          'likes.user': { $ne: myId },
+        },
+        {
+          $push: {
+            likes: { user: myId, likedAt: now },
+          },
+        },
+        { new: true }
+      ).lean();
+
+      // If missing after concurrent race or expiry, check expiry cleanly
+      if (!updated) {
+        const current = await Status.findById(status._id).lean();
+        if (!current || new Date(current.expiresAt).getTime() <= Date.now()) {
+          throw createHttpError(
+            404,
+            'This status is no longer available.',
+            ERROR_CODES.NOT_FOUND
+          );
+        }
+        updated = current;
+      }
+    }
+
+    const io = req.app.get('io');
+    if (io) {
+      const [ownerDoc, ownerBlockedIds] = await Promise.all([
+        User.findById(ownerIdStr).select('settings').lean(),
+        getBlockedUserIdsFor(ownerIdStr),
+      ]);
+      const ownerPrivacy = normalizeSettings(ownerDoc?.settings).privacy;
+      const ownerBlockedSet = new Set(ownerBlockedIds);
+      const likesCount = (updated.likes || []).filter(
+        (l) => !ownerBlockedSet.has(l.user.toString())
+      ).length;
+
+      const likerSummary = formatUserForViewer(req.user, {
+        isContact: true,
+        isBlocked: false,
+        viewerPrivacy: ownerPrivacy,
+      });
+      await hydrateAvatarUrls(likerSummary);
+
+      // Notify status owner live so like count & viewer badge update in real time
+      io.to(ownerIdStr).emit('status:liked', {
+        statusId: id,
+        ownerId: ownerIdStr,
+        liker: likerSummary,
+        likerId: myIdStr,
+        liked,
+        likedAt: now,
+        likesCount,
+      });
+
+      // Keep liker's own open tabs in sync
+      io.to(myIdStr).emit('status:liked', {
+        statusId: id,
+        ownerId: ownerIdStr,
+        likerId: myIdStr,
+        liked,
+        likedAt: now,
+        selfLiked: true,
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      statusId: id,
+      liked,
+      likedByMe: liked,
+      likedAt: now,
+    });
+  })
+);
+
 // @route   GET /api/status/:id/viewers
-// @desc    Returns paginated viewer list for the status owner only
+// @desc    Returns paginated viewer list (including likes) for the status owner only
 router.get(
   '/:id/viewers',
   asyncHandler(async (req, res) => {
@@ -744,12 +864,32 @@ router.get(
     ]);
     const blockedSet = new Set(blockedIds);
 
-    const eligibleEntries = (status.viewers || [])
-      .filter((entry) => {
-        const uid = entry?.user?.toString();
-        return uid && uid !== myIdStr && !blockedSet.has(uid);
-      })
-      .sort((a, b) => new Date(b.viewedAt).getTime() - new Date(a.viewedAt).getTime());
+    const likesByUserId = new Map();
+    (status.likes || []).forEach((entry) => {
+      const uid = entry?.user?.toString();
+      if (uid && uid !== myIdStr && !blockedSet.has(uid)) {
+        likesByUserId.set(uid, entry.likedAt || null);
+      }
+    });
+    const likesCount = likesByUserId.size;
+
+    const viewerMap = new Map();
+    (status.viewers || []).forEach((entry) => {
+      const uid = entry?.user?.toString();
+      if (uid && uid !== myIdStr && !blockedSet.has(uid)) {
+        viewerMap.set(uid, entry);
+      }
+    });
+    (status.likes || []).forEach((entry) => {
+      const uid = entry?.user?.toString();
+      if (uid && uid !== myIdStr && !blockedSet.has(uid) && !viewerMap.has(uid)) {
+        viewerMap.set(uid, { user: entry.user, viewedAt: entry.likedAt || status.createdAt });
+      }
+    });
+
+    const eligibleEntries = Array.from(viewerMap.values()).sort(
+      (a, b) => new Date(b.viewedAt).getTime() - new Date(a.viewedAt).getTime()
+    );
 
     const total = eligibleEntries.length;
     const pageSlice = eligibleEntries.slice(skip, skip + limit);
@@ -759,6 +899,7 @@ router.get(
         success: true,
         statusId: id,
         viewersCount: total,
+        likesCount,
         viewers: [],
         pagination: {
           page,
@@ -792,6 +933,8 @@ router.get(
         return {
           user: formattedUser,
           viewedAt: entry.viewedAt,
+          liked: likesByUserId.has(uid),
+          likedAt: likesByUserId.get(uid) || null,
         };
       })
       .filter(Boolean);
@@ -802,6 +945,7 @@ router.get(
       success: true,
       statusId: id,
       viewersCount: total,
+      likesCount,
       viewers,
       pagination: {
         page,

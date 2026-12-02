@@ -19,6 +19,21 @@ const viewerEntrySchema = new mongoose.Schema(
   { _id: false }
 );
 
+const likeEntrySchema = new mongoose.Schema(
+  {
+    user: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+    },
+    likedAt: {
+      type: Date,
+      default: Date.now,
+    },
+  },
+  { _id: false }
+);
+
 const statusSchema = new mongoose.Schema({
   owner: {
     type: mongoose.Schema.Types.ObjectId,
@@ -88,6 +103,10 @@ const statusSchema = new mongoose.Schema({
   ],
   viewers: {
     type: [viewerEntrySchema],
+    default: [],
+  },
+  likes: {
+    type: [likeEntrySchema],
     default: [],
   },
   createdAt: {

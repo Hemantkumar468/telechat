@@ -149,3 +149,25 @@ export const markStatusViewedInFeed = (feed = [], ownerId, statusId) => {
   });
   return changed ? nextFeed : feed;
 };
+
+export const setStatusLikedInFeed = (feed = [], ownerId, statusId, liked) => {
+  if (!statusId) return feed;
+  const nextLiked = Boolean(liked);
+  let changed = false;
+  const nextFeed = feed.map((group) => {
+    if (ownerId && group.owner?._id !== ownerId) return group;
+    const hit = group.statuses.some(
+      (s) => s._id === statusId && Boolean(s.likedByMe) !== nextLiked
+    );
+    if (!hit) return group;
+    changed = true;
+    const updatedStatuses = group.statuses.map((s) =>
+      s._id === statusId ? { ...s, likedByMe: nextLiked } : s
+    );
+    return {
+      ...group,
+      statuses: updatedStatuses,
+    };
+  });
+  return changed ? nextFeed : feed;
+};

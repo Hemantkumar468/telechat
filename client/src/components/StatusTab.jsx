@@ -75,6 +75,7 @@ const StatusTab = ({
   const hasMyStatuses = myStatuses.length > 0;
   const latestMine = hasMyStatuses ? myStatuses[0] : null;
   const totalViewsLatest = latestMine?.viewersCount || 0;
+  const totalLikesLatest = latestMine?.likesCount || 0;
 
   return (
     <div className="status-tab-wrap">
@@ -145,6 +146,7 @@ const StatusTab = ({
                   </span>
                   <span className="status-my-views-pill">
                     {totalViewsLatest} {totalViewsLatest === 1 ? 'view' : 'views'}
+                    {totalLikesLatest > 0 ? ` · ♥ ${totalLikesLatest}` : ''}
                   </span>
                 </>
               ) : (

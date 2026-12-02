@@ -310,6 +310,10 @@ const formatStatusForViewer = (
   const viewedByMe = viewersArr.some(
     (v) => (v.user?._id || v.user)?.toString() === viewerIdStr
   );
+  const likesArr = Array.isArray(plain.likes) ? plain.likes : [];
+  const likedByMe = likesArr.some(
+    (l) => (l.user?._id || l.user)?.toString() === viewerIdStr
+  );
 
   const payload = {
     _id: plain._id.toString(),
@@ -329,6 +333,7 @@ const formatStatusForViewer = (
     createdAt: plain.createdAt,
     expiresAt: plain.expiresAt,
     viewedByMe,
+    likedByMe,
     isMine: isOwner,
   };
 
@@ -338,10 +343,16 @@ const formatStatusForViewer = (
           (v) => !blockedSet.has((v.user?._id || v.user)?.toString() || '')
         )
       : viewersArr;
+    const visibleLikes = blockedSet
+      ? likesArr.filter(
+          (l) => !blockedSet.has((l.user?._id || l.user)?.toString() || '')
+        )
+      : likesArr;
     payload.privacy = plain.privacy || 'contacts';
     payload.selectedUsers = (plain.selectedUsers || []).map((id) => id.toString());
     payload.exceptUsers = (plain.exceptUsers || []).map((id) => id.toString());
     payload.viewersCount = visibleViewers.length;
+    payload.likesCount = visibleLikes.length;
   }
 
   return payload;

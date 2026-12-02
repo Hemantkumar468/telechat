@@ -16,6 +16,7 @@ const StatusViewerModal = ({
   initialStatusIndex = 0,
   onClose,
   onStatusViewed,
+  onStatusLiked,
   onStatusDeleted,
   onOpenReplyChat,
   onAddMoreStatus,
@@ -29,15 +30,17 @@ const StatusViewerModal = ({
   const [dragY, setDragY] = useState(0);
   const [isVideoMuted, setIsVideoMuted] = useState(false);
 
-  // Reply composer state (contact statuses only)
+  // Reply & Like state (contact statuses only)
   const [replyText, setReplyText] = useState('');
   const [isReplyingFocused, setIsReplyingFocused] = useState(false);
   const [sendingReply, setSendingReply] = useState(false);
+  const [likingStatus, setLikingStatus] = useState(false);
 
   // Owner-only drawers & delete confirm
   const [viewersOpen, setViewersOpen] = useState(false);
   const [viewersList, setViewersList] = useState([]);
   const [viewersTotal, setViewersTotal] = useState(0);
+  const [likesTotal, setLikesTotal] = useState(0);
   const [loadingViewers, setLoadingViewers] = useState(false);
   const [viewersError, setViewersError] = useState('');
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
@@ -349,6 +352,9 @@ const StatusViewerModal = ({
           ? data.viewersCount
           : (data.viewers || []).length
       );
+      setLikesTotal(
+        typeof data.likesCount === 'number' ? data.likesCount : 0
+      );
     } catch (error) {
       setViewersError(
         getFriendlyErrorMessage(error, 'Could not load viewer list.')
@@ -368,6 +374,7 @@ const StatusViewerModal = ({
     isOwner,
     currentStatus?._id,
     currentStatus?.viewersCount,
+    currentStatus?.likesCount,
     loadViewersList,
   ]);
 
@@ -426,6 +433,33 @@ const StatusViewerModal = ({
       );
     } finally {
       setSendingReply(false);
+    }
+  };
+
+  const handleToggleLike = async () => {
+    if (!currentStatus?._id || isOwner || likingStatus) return;
+    const statusId = currentStatus._id;
+    const targetOwnerId = ownerUser?._id;
+    const prevLiked = Boolean(currentStatus.likedByMe);
+    const optimisticLiked = !prevLiked;
+
+    setLikingStatus(true);
+    onStatusLiked?.(targetOwnerId, statusId, optimisticLiked);
+    try {
+      const res = await apiFetch(`/api/status/${statusId}/like`, {
+        method: 'POST',
+      });
+      if (typeof res?.liked === 'boolean' && res.liked !== optimisticLiked) {
+        onStatusLiked?.(targetOwnerId, statusId, res.liked);
+      }
+    } catch (error) {
+      onStatusLiked?.(targetOwnerId, statusId, prevLiked);
+      onToast(
+        getFriendlyErrorMessage(error, 'Could not update status like.'),
+        { type: 'error' }
+      );
+    } finally {
+      setLikingStatus(false);
     }
   };
 
@@ -514,6 +548,8 @@ const StatusViewerModal = ({
   if (!isOpen || !currentStatus) return null;
 
   const ownerViewsCount = currentStatus.viewersCount || 0;
+  const ownerLikesCount = currentStatus.likesCount || 0;
+  const likedByMe = Boolean(currentStatus.likedByMe);
   const swipeOpacity = Math.max(0.45, 1 - dragY / 420);
 
   return (
@@ -739,7 +775,7 @@ const StatusViewerModal = ({
           </button>
         </div>
 
-        {/* Bottom Chrome: Owner Viewed by N OR Contact Reply Input */}
+        {/* Bottom Chrome: Owner Viewed by N OR Contact Reply Input + Heart Like */}
         <div className="status-viewer-bottom status-viewer-interactive">
           {isOwner ? (
             <button
@@ -748,7 +784,7 @@ const StatusViewerModal = ({
               onClick={handleOpenViewers}
               aria-label={`Viewed by ${ownerViewsCount} ${
                 ownerViewsCount === 1 ? 'person' : 'people'
-              }`}
+              }${ownerLikesCount > 0 ? `, liked by ${ownerLikesCount}` : ''}`}
             >
               <svg
                 width="18"
@@ -763,6 +799,14 @@ const StatusViewerModal = ({
                 <circle cx="12" cy="12" r="3" />
               </svg>
               <span>Viewed by {ownerViewsCount}</span>
+              {ownerLikesCount > 0 && (
+                <span className="status-viewed-likes-pill" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
+                  </svg>
+                  {ownerLikesCount}
+                </span>
+              )}
             </button>
           ) : (
             <form className="status-reply-bar" onSubmit={handleSendReply}>
@@ -778,6 +822,29 @@ const StatusViewerModal = ({
                 aria-label={`Reply to ${ownerUser?.name || 'status'}`}
                 disabled={sendingReply}
               />
+              <button
+                type="button"
+                className={`status-like-btn ${likedByMe ? 'liked' : ''}`}
+                onClick={handleToggleLike}
+                disabled={likingStatus}
+                aria-pressed={likedByMe}
+                aria-label={likedByMe ? 'Unlike status' : 'Like status'}
+                title={likedByMe ? 'Unlike' : 'Like'}
+              >
+                <svg
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill={likedByMe ? 'currentColor' : 'none'}
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
+                </svg>
+              </button>
               <button
                 type="submit"
                 className="status-reply-send-btn"
@@ -816,6 +883,14 @@ const StatusViewerModal = ({
             <div className="status-viewers-header">
               <h4>
                 Viewed by {viewersTotal || ownerViewsCount}
+                {(likesTotal || ownerLikesCount) > 0 && (
+                  <span className="status-viewed-likes-pill inline">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
+                    </svg>
+                    {likesTotal || ownerLikesCount}
+                  </span>
+                )}
               </h4>
               <button
                 type="button"
@@ -856,9 +931,22 @@ const StatusViewerModal = ({
                       <span className="status-picker-name">
                         {entry.user?.name || 'Contact'}
                       </span>
-                      <span className="status-viewer-list-time">
-                        {formatStatusClockTime(entry.viewedAt)}
-                      </span>
+                      <div className="status-viewer-list-right">
+                        {entry.liked && (
+                          <span
+                            className="status-viewer-liked-badge"
+                            aria-label="Liked your status"
+                            title="Liked"
+                          >
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                              <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
+                            </svg>
+                          </span>
+                        )}
+                        <span className="status-viewer-list-time">
+                          {formatStatusClockTime(entry.viewedAt)}
+                        </span>
+                      </div>
                     </div>
                   </div>
                 ))

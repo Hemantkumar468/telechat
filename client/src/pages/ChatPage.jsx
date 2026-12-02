@@ -9,6 +9,7 @@ import { FRIENDLY_MESSAGES, getFriendlyErrorMessage } from '../utils/errorMessag
 import {
   markStatusViewedInFeed,
   removeStatusFromFeed,
+  setStatusLikedInFeed,
   upsertStatusIntoFeed,
 } from '../utils/statusUtils';
 import { sortChannelsByActivity } from '../utils/channelUtils';
@@ -1110,6 +1111,26 @@ const ChatPage = () => {
       }
     };
 
+    const handleStatusLiked = ({
+      statusId,
+      ownerId,
+      liked,
+      likesCount,
+      selfLiked,
+      likerId,
+    } = {}) => {
+      if (!statusId) return;
+      if (selfLiked && likerId === myId) {
+        setStatusFeed((prev) => setStatusLikedInFeed(prev, ownerId, statusId, liked));
+        return;
+      }
+      if (typeof likesCount === 'number' && (!ownerId || ownerId === myId)) {
+        setMyStatuses((prev) =>
+          prev.map((s) => (s._id === statusId ? { ...s, likesCount } : s))
+        );
+      }
+    };
+
     const handleNotificationNew = ({ notification, unreadCount }) => {
       if (notification?._id) {
         setNotifications((prev) => {
@@ -1341,6 +1362,7 @@ const ChatPage = () => {
     socket.on('status:new', handleStatusNew);
     socket.on('status:deleted', handleStatusDeleted);
     socket.on('status:viewed', handleStatusViewed);
+    socket.on('status:liked', handleStatusLiked);
     socket.on('channel:post:new', handleChannelPostNew);
     socket.on('channel:post:deleted', handleChannelPostDeleted);
     socket.on('channel:reaction', handleChannelReaction);
@@ -1382,6 +1404,7 @@ const ChatPage = () => {
       socket.off('status:new', handleStatusNew);
       socket.off('status:deleted', handleStatusDeleted);
       socket.off('status:viewed', handleStatusViewed);
+      socket.off('status:liked', handleStatusLiked);
       socket.off('channel:post:new', handleChannelPostNew);
       socket.off('channel:post:deleted', handleChannelPostDeleted);
       socket.off('channel:reaction', handleChannelReaction);
@@ -1743,6 +1766,10 @@ const ChatPage = () => {
 
   const handleStatusViewedLocal = useCallback((ownerId, statusId) => {
     setStatusFeed((prev) => markStatusViewedInFeed(prev, ownerId, statusId));
+  }, []);
+
+  const handleStatusLikedLocal = useCallback((ownerId, statusId, liked) => {
+    setStatusFeed((prev) => setStatusLikedInFeed(prev, ownerId, statusId, liked));
   }, []);
 
   const handleStatusDeletedLocal = useCallback(
@@ -2135,6 +2162,7 @@ const ChatPage = () => {
         initialStatusIndex={statusViewerState.statusIndex}
         onClose={() => setStatusViewerState((prev) => ({ ...prev, open: false }))}
         onStatusViewed={handleStatusViewedLocal}
+        onStatusLiked={handleStatusLikedLocal}
         onStatusDeleted={handleStatusDeletedLocal}
         onOpenReplyChat={handleOpenReplyChat}
         onAddMoreStatus={() => setStatusCreateOpen(true)}
