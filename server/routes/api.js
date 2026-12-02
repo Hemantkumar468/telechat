@@ -8,7 +8,8 @@ const Message = require('../models/Message');
 const Connection = require('../models/Connection');
 const Block = require('../models/Block');
 const Call = require('../models/Call');
-const { protect } = require('../middleware/authMiddleware');
+const Group = require('../models/Group');
+const { protect, optionalProtect } = require('../middleware/authMiddleware');
 const {
   getBlockBetween,
   getBlockedUserIdsFor,
@@ -20,6 +21,7 @@ const {
   buildChatObjectKey,
   uploadBufferToS3,
   getPresignedGetUrl,
+  copyObjectInS3,
 } = require('../config/s3');
 const {
   hydrateAvatarUrls,
@@ -30,7 +32,22 @@ const {
   MAX_AUDIO_DURATION_SECONDS,
   validateUploadedFile,
 } = require('../utils/mediaValidation');
-const { assertGroupMember } = require('../utils/groupHelpers');
+const {
+  assertCanSendGroupMessage,
+  assertGroupMember,
+  buildInvitePreview,
+  getGroupRoomName,
+  normalizeGroupSettings,
+} = require('../utils/groupHelpers');
+const {
+  USER_POPULATE_FIELDS,
+  REPLY_SELECT_FIELDS,
+  formatMessageForViewer,
+  formatMessagesForViewer,
+  populateMessageRelations,
+  assertCanAccessMessage,
+  deleteMessageForScope,
+} = require('../utils/messageHelpers');
 const {
   normalizeSettings,
   canViewerMessageOrRequest,
@@ -92,7 +109,7 @@ const assertUploadTargetAllowed = async (myId, { receiverId, groupId }) => {
 
   if (groupId) {
     assertValidObjectId(groupId, 'group ID');
-    await assertGroupMember(groupId, myId);
+    await assertCanSendGroupMessage(groupId, myId);
     return;
   }
 
@@ -112,6 +129,19 @@ const assertUploadTargetAllowed = async (myId, { receiverId, groupId }) => {
 
   await assertCanChat(myId, receiverId);
 };
+
+// Public/optional-auth group invite preview (returns group name, photo, and member count only)
+router.get(
+  '/groups/invite/:token',
+  optionalProtect,
+  asyncHandler(async (req, res) => {
+    const preview = await buildInvitePreview(req.params.token, req.user?._id || null);
+    res.status(200).json({
+      success: true,
+      invite: preview,
+    });
+  })
+);
 
 // All /api routes below require a valid JWT cookie
 router.use(protect);
@@ -1033,7 +1063,7 @@ router.delete(
 );
 
 // @route   GET /api/messages/:userId?page=1&limit=30
-// @desc    Loads paginated 1-to-1 chat history (only if accepted and not blocked)
+// @desc    Loads paginated 1-to-1 chat history (excludes messages deleted for requester)
 router.get(
   '/messages/:userId',
   asyncHandler(async (req, res) => {
@@ -1049,42 +1079,418 @@ router.get(
     // Enforce accepted connection & no blocks either way (throws 403 otherwise)
     await assertCanChat(req.user._id, userId);
 
-    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 30));
-    const skip = (page - 1) * limit;
+    let page = Math.max(1, parseInt(req.query.page, 10) || 1);
 
     const filter = {
+      deletedFor: { $ne: req.user._id },
       $or: [
         { sender: req.user._id, receiver: userId },
         { sender: userId, receiver: req.user._id },
       ],
     };
 
+    if (typeof req.query.around === 'string' && mongoose.Types.ObjectId.isValid(req.query.around)) {
+      const targetMsg = await Message.findOne({
+        _id: req.query.around,
+        ...filter,
+      })
+        .select('createdAt _id')
+        .lean();
+      if (targetMsg) {
+        const newerCount = await Message.countDocuments({
+          ...filter,
+          $or: [
+            { createdAt: { $gt: targetMsg.createdAt } },
+            { createdAt: targetMsg.createdAt, _id: { $gt: targetMsg._id } },
+          ],
+        });
+        page = Math.floor(newerCount / limit) + 1;
+      }
+    }
+
+    const skip = (page - 1) * limit;
+
     // Fetch newest messages first for pagination (page=1 gives the latest messages),
     // then reverse so the frontend receives them in chronological (oldest -> newest) order.
-    const [totalMessages, messagesDesc] = await Promise.all([
+    const [totalMessages, messagesDesc, contactSet, blockedIds] = await Promise.all([
       Message.countDocuments(filter),
       Message.find(filter)
         .sort({ createdAt: -1, _id: -1 })
         .skip(skip)
         .limit(limit)
+        .populate({
+          path: 'replyTo',
+          select: REPLY_SELECT_FIELDS,
+          populate: { path: 'sender', select: USER_POPULATE_FIELDS },
+        })
         .lean(),
+      getAcceptedContactIdSet(req.user._id),
+      getBlockedUserIdsFor(req.user._id),
     ]);
 
-    const hydratedMessages = await hydrateMessagesList(messagesDesc.reverse());
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+    const formattedMessages = await formatMessagesForViewer(messagesDesc.reverse(), req.user._id, {
+      contactSet,
+      blockedSet: new Set(blockedIds),
+      viewerPrivacy,
+    });
 
     const totalPages = Math.ceil(totalMessages / limit) || 1;
     const hasMore = skip + messagesDesc.length < totalMessages;
 
     res.status(200).json({
       success: true,
-      messages: hydratedMessages,
+      messages: formattedMessages,
       pagination: {
         page,
         limit,
         totalMessages,
         totalPages,
         hasMore,
+      },
+    });
+  })
+);
+
+// @route   DELETE /api/messages/:id?scope=me|everyone
+// @desc    Deletes a message for the user ("me") or for everyone (sender <= 48h, or group admin)
+router.delete(
+  '/messages/:id',
+  asyncHandler(async (req, res) => {
+    const scope = String(req.query?.scope || req.body?.scope || 'me').trim().toLowerCase();
+    const result = await deleteMessageForScope({
+      messageId: req.params.id,
+      scope,
+      actorUser: req.user,
+      io: req.app.get('io'),
+    });
+
+    res.status(200).json({
+      success: true,
+      ...result,
+    });
+  })
+);
+
+// @route   POST /api/messages/bulk-delete
+// @desc    Deletes multiple messages at once for "me" or "everyone"
+router.post(
+  '/messages/bulk-delete',
+  asyncHandler(async (req, res) => {
+    const rawIds = Array.isArray(req.body?.messageIds) ? req.body.messageIds : [];
+    const scope = String(req.body?.scope || 'me').trim().toLowerCase();
+    if (rawIds.length === 0) {
+      throw createHttpError(400, 'Please select at least one message.', ERROR_CODES.VALIDATION_ERROR);
+    }
+
+    const uniqueIds = Array.from(new Set(rawIds.map((x) => String(x || '').trim()).filter(Boolean))).slice(0, 50);
+    const io = req.app.get('io');
+    const deletedIds = [];
+    const failed = [];
+
+    for (const msgId of uniqueIds) {
+      try {
+        const resItem = await deleteMessageForScope({
+          messageId: msgId,
+          scope,
+          actorUser: req.user,
+          io,
+        });
+        deletedIds.push(resItem.messageId);
+      } catch (err) {
+        failed.push({ messageId: msgId, message: err.message });
+      }
+    }
+
+    if (deletedIds.length === 0) {
+      throw createHttpError(
+        403,
+        failed[0]?.message || 'Could not delete the selected messages.',
+        ERROR_CODES.NOT_ALLOWED
+      );
+    }
+
+    res.status(200).json({
+      success: true,
+      scope,
+      deletedIds,
+      failedCount: failed.length,
+    });
+  })
+);
+
+// @route   POST /api/messages/:id/forward
+// @desc    Forwards a message to accepted contacts and/or groups (creates independent S3 copies for media)
+router.post(
+  '/messages/:id/forward',
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    assertValidObjectId(id, 'message ID');
+
+    const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : [];
+    if (rawTargets.length === 0) {
+      throw createHttpError(
+        400,
+        'Please pick at least one chat or group to forward to.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
+    }
+    if (rawTargets.length > 10) {
+      throw createHttpError(
+        400,
+        'You can forward to up to 10 chats at a time.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
+    }
+
+    const sourceMsg = await Message.findById(id).lean();
+    if (!sourceMsg) {
+      throw createHttpError(404, 'This message could not be found.', ERROR_CODES.NOT_FOUND);
+    }
+
+    await assertCanAccessMessage(sourceMsg, req.user._id);
+
+    const myId = req.user._id.toString();
+    const deletedForMe = Array.isArray(sourceMsg.deletedFor)
+      ? sourceMsg.deletedFor.some((uid) => uid.toString() === myId)
+      : false;
+    if (sourceMsg.deletedForEveryone || deletedForMe || sourceMsg.type === 'system') {
+      throw createHttpError(
+        400,
+        'This message cannot be forwarded.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
+    }
+
+    // Deduplicate and authorize every target upfront before creating files/messages
+    const seenTargetKeys = new Set();
+    const validatedTargets = [];
+    for (const item of rawTargets) {
+      const targetType = item?.type;
+      const targetId = typeof item?.id === 'string' ? item.id.trim() : '';
+      if ((targetType !== 'user' && targetType !== 'group') || !mongoose.Types.ObjectId.isValid(targetId)) {
+        throw createHttpError(400, 'Please pick valid chats to forward to.', ERROR_CODES.VALIDATION_ERROR);
+      }
+      const dedupeKey = `${targetType}:${targetId}`;
+      if (seenTargetKeys.has(dedupeKey)) continue;
+      seenTargetKeys.add(dedupeKey);
+
+      if (targetType === 'user') {
+        if (targetId === myId) {
+          throw createHttpError(400, 'You cannot forward here.', ERROR_CODES.VALIDATION_ERROR);
+        }
+        const exists = await User.exists({ _id: targetId });
+        if (!exists) {
+          throw createHttpError(404, 'One of the selected contacts could not be found.', ERROR_CODES.USER_NOT_FOUND);
+        }
+        await assertCanChat(myId, targetId);
+        validatedTargets.push({ type: 'user', id: targetId, groupDoc: null });
+      } else {
+        const { group } = await assertCanSendGroupMessage(targetId, req.user._id);
+        validatedTargets.push({ type: 'group', id: targetId, groupDoc: group });
+      }
+    }
+
+    const io = req.app.get('io');
+    const createdMessages = [];
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+
+    for (const target of validatedTargets) {
+      let clonedFile;
+      if (sourceMsg.file?.key) {
+        const ext = path.extname(sourceMsg.file.name || '') || '';
+        const nextKey = buildChatObjectKey(myId, ext);
+        await copyObjectInS3(sourceMsg.file.key, nextKey, sourceMsg.file.mimeType || '');
+        clonedFile = {
+          key: nextKey,
+          name: sourceMsg.file.name || 'File',
+          size: sourceMsg.file.size || 0,
+          mimeType: sourceMsg.file.mimeType || '',
+          duration: sourceMsg.file.duration || sourceMsg.duration || 0,
+        };
+      }
+
+      const now = new Date();
+      let initialDeliveredTo = [];
+      if (target.type === 'group' && target.groupDoc) {
+        const onlineMemberIds = (target.groupDoc.members || [])
+          .map((m) => m.user.toString())
+          .filter((mid) => mid !== myId && isUserOnline(mid));
+        initialDeliveredTo = onlineMemberIds.map((uid) => ({ user: uid, at: now }));
+      } else if (target.type === 'user' && isUserOnline(target.id)) {
+        initialDeliveredTo = [{ user: target.id, at: now }];
+      }
+
+      const doc = await Message.create({
+        sender: req.user._id,
+        ...(target.type === 'group' ? { group: target.id } : { receiver: target.id }),
+        type: sourceMsg.type,
+        text: sourceMsg.text || '',
+        ...(clonedFile && { file: clonedFile }),
+        ...(sourceMsg.duration > 0 && { duration: sourceMsg.duration }),
+        forwarded: true,
+        deliveredTo: initialDeliveredTo,
+        seenBy: [],
+        seen: false,
+      });
+
+      if (target.type === 'group' && target.groupDoc) {
+        await populateMessageRelations(doc);
+        const rawDoc = doc.toObject();
+        const senderMsg = await formatMessageForViewer(rawDoc, req.user._id, {
+          contactSet: await getAcceptedContactIdSet(req.user._id),
+          blockedSet: new Set(await getBlockedUserIdsFor(req.user._id)),
+          viewerPrivacy,
+        });
+        createdMessages.push(senderMsg);
+
+        if (io) {
+          const memberIds = (target.groupDoc.members || []).map((m) => m.user.toString());
+          const onlineMembers = memberIds.filter((mid) => mid !== myId && isUserOnline(mid));
+          io.to(myId).emit('group:message:receive', senderMsg);
+
+          if (onlineMembers.length > 0) {
+            const [senderContacts, senderBlockedIds, memberDocs] = await Promise.all([
+              getAcceptedContactIdSet(myId),
+              getBlockedUserIdsFor(myId),
+              User.find({ _id: { $in: onlineMembers } }).select('settings').lean(),
+            ]);
+            const blockedSet = new Set(senderBlockedIds);
+            const privacyById = new Map(
+              memberDocs.map((u) => [u._id.toString(), normalizeSettings(u.settings).privacy])
+            );
+
+            await Promise.all(
+              onlineMembers.map(async (viewerId) => {
+                const payload = await formatMessageForViewer(rawDoc, viewerId, {
+                  contactSet: senderContacts,
+                  blockedSet,
+                  viewerPrivacy: privacyById.get(viewerId),
+                });
+                io.to(viewerId).emit('group:message:receive', payload);
+              })
+            );
+          }
+        }
+      } else {
+        const formattedDm = await formatMessageForViewer(doc.toObject(), req.user._id);
+        createdMessages.push(formattedDm);
+        if (io) {
+          io.to(target.id).emit('message:receive', formattedDm);
+          io.to(myId).emit('message:receive', formattedDm);
+        }
+      }
+    }
+
+    res.status(201).json({
+      success: true,
+      forwardedCount: createdMessages.length,
+      messages: createdMessages,
+    });
+  })
+);
+
+// @route   GET /api/messages/:id/info
+// @desc    Returns read ("seenBy") and delivery ("deliveredTo") timestamps for a message
+router.get(
+  '/messages/:id/info',
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    assertValidObjectId(id, 'message ID');
+
+    const message = await Message.findById(id)
+      .populate('deliveredTo.user', USER_POPULATE_FIELDS)
+      .populate('seenBy.user', USER_POPULATE_FIELDS)
+      .lean();
+    if (!message) {
+      throw createHttpError(404, 'This message could not be found.', ERROR_CODES.NOT_FOUND);
+    }
+
+    const { isGroup, isGroupAdmin, isSender, partnerId } = await assertCanAccessMessage(
+      message,
+      req.user._id
+    );
+
+    if (!isSender && !isGroupAdmin) {
+      throw createHttpError(
+        403,
+        'Only the message sender or a group admin can view message info.',
+        ERROR_CODES.NOT_ALLOWED
+      );
+    }
+
+    const [contactSet, blockedIds] = await Promise.all([
+      getAcceptedContactIdSet(req.user._id),
+      getBlockedUserIdsFor(req.user._id),
+    ]);
+    const blockedSet = new Set(blockedIds);
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+    const myIdStr = req.user._id.toString();
+    const msgSenderStr = (message.sender?._id || message.sender).toString();
+
+    const formatReceiptUser = (u) => {
+      if (!u || !u._id) return null;
+      const uid = u._id.toString();
+      if (uid === myIdStr) return formatUserForViewer(u, { isSelf: true });
+      return formatUserForViewer(u, {
+        isContact: contactSet.has(uid),
+        isBlocked: blockedSet.has(uid),
+        viewerPrivacy,
+      });
+    };
+
+    const seenByMap = new Map();
+    for (const entry of message.seenBy || []) {
+      const formattedUser = formatReceiptUser(entry.user);
+      if (!formattedUser || formattedUser._id.toString() === msgSenderStr) continue;
+      seenByMap.set(formattedUser._id.toString(), {
+        user: formattedUser,
+        at: entry.at,
+      });
+    }
+
+    // Legacy DM support: if DM has seen === true before seenBy existed, show partner in seenBy
+    if (!isGroup && message.seen && seenByMap.size === 0 && partnerId) {
+      const partnerDoc = await User.findById(partnerId).select(USER_POPULATE_FIELDS).lean();
+      const formattedPartner = formatReceiptUser(partnerDoc);
+      if (formattedPartner) {
+        seenByMap.set(partnerId, { user: formattedPartner, at: message.createdAt });
+      }
+    }
+
+    const seenByList = Array.from(seenByMap.values()).sort(
+      (a, b) => new Date(b.at).getTime() - new Date(a.at).getTime()
+    );
+
+    const deliveredOnlyMap = new Map();
+    for (const entry of message.deliveredTo || []) {
+      const formattedUser = formatReceiptUser(entry.user);
+      if (!formattedUser) continue;
+      const uid = formattedUser._id.toString();
+      if (uid === msgSenderStr || seenByMap.has(uid)) continue;
+      deliveredOnlyMap.set(uid, {
+        user: formattedUser,
+        at: entry.at,
+      });
+    }
+
+    const deliveredToList = Array.from(deliveredOnlyMap.values()).sort(
+      (a, b) => new Date(b.at).getTime() - new Date(a.at).getTime()
+    );
+
+    await hydrateAvatarUrls(seenByList);
+    await hydrateAvatarUrls(deliveredToList);
+
+    res.status(200).json({
+      success: true,
+      info: {
+        messageId: message._id.toString(),
+        isGroup,
+        createdAt: message.createdAt,
+        seen: Boolean(message.seen || seenByList.length > 0),
+        seenBy: seenByList,
+        deliveredTo: deliveredToList,
       },
     });
   })
@@ -1156,14 +1562,20 @@ router.patch(
     assertValidObjectId(userId, 'user ID');
     await assertCanChat(req.user._id, userId);
 
-    const result = await Message.updateMany(
-      {
-        sender: userId,
-        receiver: req.user._id,
-        seen: false,
+    const now = new Date();
+    const unseenFilter = {
+      sender: userId,
+      receiver: req.user._id,
+      seen: false,
+    };
+
+    const result = await Message.updateMany(unseenFilter, {
+      $set: { seen: true },
+      $push: {
+        seenBy: { user: req.user._id, at: now },
+        deliveredTo: { user: req.user._id, at: now },
       },
-      { $set: { seen: true } }
-    );
+    });
 
     // Notify the sender in real time via Socket.io so their checkmarks update
     if (result.modifiedCount > 0) {
@@ -1171,6 +1583,7 @@ router.patch(
       if (io) {
         io.to(userId).emit('message:seen', {
           byUserId: req.user._id.toString(),
+          seenAt: now,
         });
       }
     }

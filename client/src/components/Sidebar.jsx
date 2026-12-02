@@ -7,11 +7,30 @@ import CallsHistory from './CallsHistory';
 import { FRIENDLY_MESSAGES } from '../utils/errorMessages';
 import { SETTINGS_COPY } from '../utils/settingsCopy';
 
+const formatSidebarTime = (isoDate) => {
+  if (!isoDate) return '';
+  const date = new Date(isoDate);
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+};
+
 const Sidebar = ({
   activeTab,
   onTabChange,
   contacts,
   loadingContacts,
+  groups = [],
+  loadingGroups = false,
+  selectedUser,
+  selectedGroup,
+  onSelectUser,
+  onSelectGroup,
+  onOpenNewGroup,
+  newGroupButtonRef,
   searchQuery,
   onSearchChange,
   searchResults,
@@ -20,15 +39,15 @@ const Sidebar = ({
   outgoingRequests,
   loadingRequests,
   busyActionId,
-  selectedUser,
-  onSelectUser,
   onSendRequest,
   onAcceptRequest,
   onRejectRequest,
   onCancelRequest,
   onMessageUser,
   typingUsers,
+  groupTypingUsers = {},
   unreadCounts,
+  mentionCounts = {},
   onOpenSettings,
   settingsButtonRef,
 }) => {
@@ -175,12 +194,117 @@ const Sidebar = ({
         </button>
       </nav>
 
-      {/* Tab 1: Accepted Contacts Only */}
+      {/* Tab 1: Groups and Accepted Contacts */}
       {activeTab === 'chats' && (
         <div className="user-list">
-          {loadingContacts && contacts.length === 0 ? (
-            <div className="sidebar-empty">Loading contacts...</div>
-          ) : contacts.length === 0 ? (
+          <div className="new-group-bar">
+            <button
+              ref={newGroupButtonRef}
+              type="button"
+              className="new-group-trigger-btn"
+              onClick={onOpenNewGroup}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                <circle cx="9" cy="7" r="4" />
+                <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+              </svg>
+              <span>New group</span>
+            </button>
+          </div>
+
+          {groups.length > 0 && (
+            <>
+              <div className="sidebar-section-label">Groups ({groups.length})</div>
+              {groups.map((group) => {
+                const isSelected = selectedGroup?._id === group._id;
+                const unread = unreadCounts[group._id] || 0;
+                const mentions = mentionCounts[group._id] || 0;
+                const isMuted = Boolean(
+                  group.mute?.isMuted &&
+                    (!group.mute.mutedUntil ||
+                      new Date(group.mute.mutedUntil).getTime() > Date.now())
+                );
+                const activityTime = formatSidebarTime(
+                  group.lastMessage?.createdAt || group.createdAt
+                );
+                const typingMap = groupTypingUsers[group._id] || {};
+                const typingNames = Object.values(typingMap).filter(Boolean);
+                const typingLabel =
+                  typingNames.length === 1
+                    ? `${typingNames[0]} is typing...`
+                    : typingNames.length > 1
+                    ? `${typingNames.slice(0, 2).join(', ')} typing...`
+                    : '';
+
+                const lastText = group.lastMessage
+                  ? group.lastMessage.deletedForEveryone
+                    ? 'This message was deleted'
+                    : group.lastMessage.text ||
+                      (group.lastMessage.type === 'image'
+                        ? 'Photo'
+                        : group.lastMessage.type === 'video'
+                        ? 'Video'
+                        : group.lastMessage.type === 'audio'
+                        ? 'Voice message'
+                        : group.lastMessage.type === 'document'
+                        ? group.lastMessage.file?.name || 'File'
+                        : '')
+                  : '';
+
+                const preview = lastText
+                  ? group.lastMessage?.type === 'system'
+                    ? lastText
+                    : `${group.lastMessage?.sender?.name ? `${group.lastMessage.sender.name}: ` : ''}${lastText}`
+                  : `${group.members?.length || 0} members`;
+
+                return (
+                  <div
+                    key={group._id}
+                    className={`user-row ${isSelected ? 'active' : ''}`}
+                    onClick={() => onSelectGroup(group)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => e.key === 'Enter' && onSelectGroup(group)}
+                  >
+                    <Avatar user={group} size={46} />
+
+                    <div className="user-row-body">
+                      <div className="user-row-top">
+                        <span className="user-name">{group.name}</span>
+                        <div className="sidebar-row-meta">
+                          {isMuted && (
+                            <span className="sidebar-muted-tag" title="Muted" aria-label="Muted">
+                              🔇
+                            </span>
+                          )}
+                          {activityTime && <span className="sidebar-time">{activityTime}</span>}
+                          {mentions > 0 && (
+                            <span
+                              className="mention-badge"
+                              aria-label={`${mentions} mentions`}
+                              title={`${mentions} unread mention${mentions === 1 ? '' : 's'}`}
+                            >
+                              {mentions > 1 ? `@${mentions}` : '@'}
+                            </span>
+                          )}
+                          {unread > 0 && <span className="unread-badge">{unread}</span>}
+                        </div>
+                      </div>
+                      <div className={`user-status ${typingLabel ? 'typing' : ''}`}>
+                        {typingLabel || preview}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </>
+          )}
+
+          {loadingContacts && contacts.length === 0 && loadingGroups && groups.length === 0 ? (
+            <div className="sidebar-empty">Loading chats...</div>
+          ) : contacts.length === 0 && groups.length === 0 ? (
             <div className="sidebar-empty">
               <p style={{ marginBottom: '0.9rem' }}>No accepted contacts yet.</p>
               <button
@@ -192,39 +316,44 @@ const Sidebar = ({
               </button>
             </div>
           ) : (
-            contacts.map((contact) => {
-              const isSelected = selectedUser?._id === contact._id;
-              const isOnline = onlineUserIds.has(contact._id);
-              const isTyping = Boolean(typingUsers[contact._id]);
-              const unread = unreadCounts[contact._id] || 0;
+            <>
+              {groups.length > 0 && contacts.length > 0 && (
+                <div className="sidebar-section-label">Direct chats</div>
+              )}
+              {contacts.map((contact) => {
+                const isSelected = selectedUser?._id === contact._id;
+                const isOnline = onlineUserIds.has(contact._id);
+                const isTyping = Boolean(typingUsers[contact._id]);
+                const unread = unreadCounts[contact._id] || 0;
 
-              return (
-                <div
-                  key={contact._id}
-                  className={`user-row ${isSelected ? 'active' : ''}`}
-                  onClick={() => onSelectUser(contact)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => e.key === 'Enter' && onSelectUser(contact)}
-                >
-                  <Avatar user={contact} size={46} isOnline={isOnline} />
+                return (
+                  <div
+                    key={contact._id}
+                    className={`user-row ${isSelected ? 'active' : ''}`}
+                    onClick={() => onSelectUser(contact)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => e.key === 'Enter' && onSelectUser(contact)}
+                  >
+                    <Avatar user={contact} size={46} isOnline={isOnline} />
 
-                  <div className="user-row-body">
-                    <div className="user-row-top">
-                      <span className="user-name">{contact.name}</span>
-                      {unread > 0 && <span className="unread-badge">{unread}</span>}
-                    </div>
-                    <div
-                      className={`user-status ${
-                        isTyping ? 'typing' : isOnline ? 'online' : ''
-                      }`}
-                    >
-                      {isTyping ? 'typing...' : isOnline ? 'online' : 'offline'}
+                    <div className="user-row-body">
+                      <div className="user-row-top">
+                        <span className="user-name">{contact.name}</span>
+                        {unread > 0 && <span className="unread-badge">{unread}</span>}
+                      </div>
+                      <div
+                        className={`user-status ${
+                          isTyping ? 'typing' : isOnline ? 'online' : ''
+                        }`}
+                      >
+                        {isTyping ? 'typing...' : isOnline ? 'online' : 'offline'}
+                      </div>
                     </div>
                   </div>
-                </div>
-              );
-            })
+                );
+              })}
+            </>
           )}
         </div>
       )}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
 import { apiFetch } from '../utils/api';
@@ -19,13 +19,30 @@ import {
 } from '../utils/media';
 import ChatHeader from './ChatHeader';
 import AudioMessagePlayer from './AudioMessagePlayer';
-import { UserProfileSheet, GroupMembersSheet } from './UserProfileSheet';
+import Avatar from './Avatar';
+import { UserProfileSheet } from './UserProfileSheet';
+import GroupInfoSheet from './GroupInfoSheet';
 import CallLogBubble from './CallLogBubble';
+import MessageInfoSheet from './MessageInfoSheet';
+import ForwardMessageModal from './ForwardMessageModal';
+import { MessageActionSheet, DeleteConfirmModal } from './MessageDialogs';
 import { useToast } from '../context/ToastContext';
 import { useCall } from '../context/CallContext';
 import { FRIENDLY_MESSAGES, getFriendlyErrorMessage } from '../utils/errorMessages';
 
 const MESSAGES_PER_PAGE = 30;
+const DELETE_EVERYONE_WINDOW_MS = 48 * 60 * 60 * 1000;
+
+const getMessageSnippet = (msg) => {
+  if (!msg) return '';
+  if (msg.deletedForEveryone) return 'This message was deleted';
+  if (msg.text) return msg.text;
+  if (msg.type === 'image') return 'Photo';
+  if (msg.type === 'video') return 'Video';
+  if (msg.type === 'audio') return 'Voice message';
+  if (msg.type === 'document') return msg.fileName || msg.file?.name || 'Document';
+  return 'Message';
+};
 
 const formatMessageTime = (isoDate) => {
   if (!isoDate) return '';
@@ -53,12 +70,17 @@ const formatDateDivider = (isoDate) => {
 const ChatWindow = ({
   selectedUser,
   selectedGroup = null,
+  contacts = [],
+  groups = [],
   onBack,
   isPartnerTyping,
+  partnerTypingText = '',
   blockedHint,
   onBlockUser,
   onUnblockUser,
   onOpenDirectChat,
+  onGroupUpdated,
+  onGroupRemoved,
   otherUnreadCount = 0,
 }) => {
   const { user } = useAuth();
@@ -97,8 +119,27 @@ const ChatWindow = ({
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [voiceUploadProgress, setVoiceUploadProgress] = useState(null);
 
+  // Phase C interactive messaging state (reply, @mention, forward, info, pins, select/delete)
+  const [replyingTo, setReplyingTo] = useState(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState('');
+  const [activePinIndex, setActivePinIndex] = useState(0);
+  const [mentionQuery, setMentionQuery] = useState(null); // { start, end, query }
+  const [pickedMentions, setPickedMentions] = useState([]); // [{ _id, name, username, token }]
+  const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
+  const [actionMenuMsg, setActionMenuMsg] = useState(null);
+  const [infoModalMsg, setInfoModalMsg] = useState(null);
+  const [forwardModalMsg, setForwardModalMsg] = useState(null);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedMsgIds, setSelectedMsgIds] = useState([]);
+  const [deleteModalState, setDeleteModalState] = useState(null); // { ids, canDeleteForEveryone }
+  const [deletingMessages, setDeletingMessages] = useState(false);
+
   const messagesContainerRef = useRef(null);
   const messagesEndRef = useRef(null);
+  const composerInputRef = useRef(null);
+  const messageNodeRefs = useRef(new Map());
+  const longPressTimerRef = useRef(null);
+  const highlightTimerRef = useRef(null);
   const typingTimeoutRef = useRef(null);
   const isTypingSentRef = useRef(false);
   const menuRef = useRef(null);
@@ -247,11 +288,54 @@ const ChatWindow = ({
   const videoInputRef = useRef(null);
   const docInputRef = useRef(null);
 
+  const myGroupEntry = isGroup
+    ? (selectedGroup?.members || []).find(
+        (m) => (m.user?._id || m.user) === user?._id
+      )
+    : null;
+  const isGroupAdmin = myGroupEntry?.role === 'admin';
+  const groupAdminOnlyMessage =
+    isGroup &&
+    Boolean(selectedGroup?.settings?.onlyAdminsCanMessage) &&
+    !isGroupAdmin;
+  const canPinInGroup =
+    isGroup &&
+    (isGroupAdmin || !selectedGroup?.settings?.onlyAdminsCanPin);
+  const pinnedItems = useMemo(
+    () => (isGroup ? selectedGroup?.pinnedMessages || [] : []),
+    [isGroup, selectedGroup?.pinnedMessages]
+  );
+  const pinnedMessageIdSet = useMemo(
+    () => new Set(pinnedItems.map((p) => p?.message?._id).filter(Boolean)),
+    [pinnedItems]
+  );
+
+  const mentionCandidates = useMemo(() => {
+    if (!isGroup || !mentionQuery) return [];
+    const q = mentionQuery.query.toLowerCase();
+    return (selectedGroup?.members || [])
+      .map((m) => m.user)
+      .filter((u) => {
+        if (!u?._id || u._id === user?._id) return false;
+        if (!q) return true;
+        return (
+          (u.name || '').toLowerCase().includes(q) ||
+          (u.username || '').toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 6);
+  }, [isGroup, mentionQuery, selectedGroup?.members, user?._id]);
+
   const disabledReason = blockedHint || apiBlockedHint;
   const chatAllowed = !disabledReason;
+  const canSendInChat = chatAllowed && !groupAdminOnlyMessage;
   const isUploading = uploadProgress !== null;
   const isUploadingVoice = voiceUploadProgress !== null;
   const showSendButton = text.trim().length > 0 || Boolean(pendingMedia);
+
+  useEffect(() => {
+    setApiBlockedHint('');
+  }, [selectedGroup?.settings?.onlyAdminsCanMessage, myGroupEntry?.role]);
 
   useEffect(() => {
     activeChatIdRef.current = activeChatId || null;
@@ -341,11 +425,13 @@ const ChatWindow = ({
     };
   }, [pendingMedia]);
 
-  // Ensure mic tracks and uploads are always cleaned up on component unmount
+  // Ensure mic tracks, timers, and uploads are always cleaned up on component unmount
   useEffect(
     () => () => {
       cancelActiveRecording();
       cancelVoiceUpload();
+      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
     },
     [cancelActiveRecording, cancelVoiceUpload]
   );
@@ -397,7 +483,13 @@ const ChatWindow = ({
         setHasMore(Boolean(data.pagination?.hasMore));
         scrollToBottom('auto');
 
-        if (!groupMode) {
+        if (groupMode) {
+          if (socket?.connected) {
+            socket.emit('group:message:seen', { groupId: targetId });
+          } else {
+            await apiFetch(`/api/groups/${targetId}/messages/seen`, { method: 'PATCH' }).catch(() => {});
+          }
+        } else {
           await apiFetch(`/api/messages/seen/${targetId}`, { method: 'PATCH' }).catch(() => {});
         }
       } catch (error) {
@@ -432,11 +524,23 @@ const ChatWindow = ({
         }
       }
     },
-    [scrollToBottom, toast]
+    [scrollToBottom, socket, toast]
   );
 
   // 1. Load initial chat history from MongoDB when a chat/group is opened
   useEffect(() => {
+    setReplyingTo(null);
+    setHighlightedMsgId('');
+    setActivePinIndex(0);
+    setMentionQuery(null);
+    setPickedMentions([]);
+    setActionMenuMsg(null);
+    setInfoModalMsg(null);
+    setForwardModalMsg(null);
+    setSelectionMode(false);
+    setSelectedMsgIds([]);
+    setDeleteModalState(null);
+
     if (!activeChatId) {
       setMessages([]);
       setHistoryError('');
@@ -610,6 +714,11 @@ const ChatWindow = ({
       });
 
       scrollToBottom('smooth');
+
+      const incomingSenderId = typeof msg.sender === 'object' ? msg.sender?._id : msg.sender;
+      if (incomingSenderId !== myId && msg.type !== 'system') {
+        socket.emit('group:message:seen', { groupId: targetId });
+      }
     };
 
     const handleMessagesSeen = ({ byUserId }) => {
@@ -622,21 +731,185 @@ const ChatWindow = ({
       );
     };
 
+    const handleGroupMessageReceipt = ({ groupId, userId: readerId, messageIds }) => {
+      if (!isGroup || groupId !== targetId || readerId === myId || !Array.isArray(messageIds)) {
+        return;
+      }
+      const seenSet = new Set(messageIds);
+      setMessages((prev) =>
+        prev.map((msg) => {
+          if (!seenSet.has(msg._id)) return msg;
+          return {
+            ...msg,
+            seenCount: Math.max(msg.seenCount || 0, 1),
+            deliveredCount: Math.max(msg.deliveredCount || 0, 1),
+          };
+        })
+      );
+    };
+
+    const handleMessageDeleted = ({
+      messageId,
+      scope,
+      conversationType,
+      groupId,
+      senderId,
+      receiverId,
+      partnerId,
+      text: deletedText,
+    }) => {
+      if (!messageId) return;
+      const matchesGroup = isGroup && conversationType === 'group' && groupId === targetId;
+      const matchesDm =
+        !isGroup &&
+        conversationType === 'direct' &&
+        ((senderId === targetId && receiverId === myId) ||
+          (senderId === myId && receiverId === targetId) ||
+          partnerId === targetId);
+      if (!matchesGroup && !matchesDm) return;
+
+      setSelectedMsgIds((prev) => prev.filter((id) => id !== messageId));
+      if (scope === 'everyone') {
+        setReplyingTo((prev) => (prev?._id === messageId ? null : prev));
+      }
+
+      if (scope === 'me') {
+        setMessages((prev) => prev.filter((m) => m._id !== messageId));
+        setLightboxMedia((prev) => (prev?.messageId === messageId ? null : prev));
+        return;
+      }
+
+      if (scope === 'everyone') {
+        const placeholder = deletedText || 'This message was deleted';
+        setLightboxMedia((prev) => (prev?.messageId === messageId ? null : prev));
+        setMessages((prev) =>
+          prev.map((m) => {
+            let updated = m;
+            if (m._id === messageId) {
+              updated = {
+                ...m,
+                type: 'text',
+                text: placeholder,
+                file: undefined,
+                duration: 0,
+                mentions: [],
+                forwarded: false,
+                deletedForEveryone: true,
+              };
+            }
+            if (updated.replyTo?._id === messageId) {
+              updated = {
+                ...updated,
+                replyTo: {
+                  ...updated.replyTo,
+                  type: 'text',
+                  text: placeholder,
+                  fileName: '',
+                  deletedForEveryone: true,
+                },
+              };
+            }
+            return updated;
+          })
+        );
+      }
+    };
+
     socket.on('message:receive', handleReceiveMessage);
     socket.on('group:message:receive', handleReceiveGroupMessage);
     socket.on('message:seen', handleMessagesSeen);
+    socket.on('group:message:receipt', handleGroupMessageReceipt);
+    socket.on('message:deleted', handleMessageDeleted);
 
     return () => {
       socket.off('message:receive', handleReceiveMessage);
       socket.off('group:message:receive', handleReceiveGroupMessage);
       socket.off('message:seen', handleMessagesSeen);
+      socket.off('group:message:receipt', handleGroupMessageReceipt);
+      socket.off('message:deleted', handleMessageDeleted);
     };
   }, [socket, activeChatId, isGroup, user?._id, scrollToBottom]);
 
-  // 4. Typing indicators
+  // 4. Typing indicators & @mention detection
+  const updateMentionAutocomplete = useCallback(
+    (nextText, cursorPos) => {
+      if (!isGroup) {
+        setMentionQuery(null);
+        return;
+      }
+      const pos = typeof cursorPos === 'number' ? cursorPos : nextText.length;
+      const beforeCursor = nextText.slice(0, pos);
+      const match = /(?:^|[\s(])@([a-zA-Z0-9_\s]{0,24})$/.exec(beforeCursor);
+      if (match) {
+        const atIdx = beforeCursor.lastIndexOf('@');
+        setMentionQuery({ start: atIdx, end: pos, query: match[1] });
+        setMentionActiveIdx(0);
+      } else {
+        setMentionQuery(null);
+      }
+    },
+    [isGroup]
+  );
+
+  const insertMention = useCallback(
+    (memberUser) => {
+      if (!memberUser?._id || !mentionQuery) return;
+      const tokenHandle = memberUser.username
+        ? `@${memberUser.username}`
+        : `@${(memberUser.name || 'member').split(/\s+/)[0]}`;
+      const before = text.slice(0, mentionQuery.start);
+      const after = text.slice(mentionQuery.end);
+      const nextText = `${before}${tokenHandle} ${after}`;
+      const nextCursorPos = before.length + tokenHandle.length + 1;
+
+      setText(nextText);
+      setPickedMentions((prev) => {
+        if (prev.some((m) => m._id === memberUser._id)) return prev;
+        return [
+          ...prev,
+          {
+            _id: memberUser._id,
+            name: memberUser.name,
+            username: memberUser.username || '',
+            token: tokenHandle,
+          },
+        ];
+      });
+      setMentionQuery(null);
+      setMentionActiveIdx(0);
+
+      requestAnimationFrame(() => {
+        if (composerInputRef.current) {
+          composerInputRef.current.focus();
+          composerInputRef.current.setSelectionRange?.(nextCursorPos, nextCursorPos);
+        }
+      });
+    },
+    [mentionQuery, text]
+  );
+
+  const handleComposerKeyDown = (e) => {
+    if (!mentionQuery || mentionCandidates.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setMentionActiveIdx((prev) => (prev + 1) % mentionCandidates.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setMentionActiveIdx((prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length);
+    } else if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault();
+      const chosen = mentionCandidates[mentionActiveIdx] || mentionCandidates[0];
+      if (chosen) insertMention(chosen);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setMentionQuery(null);
+    }
+  };
+
   const handleInputChange = (e) => {
     const value = e.target.value;
     setText(value);
+    updateMentionAutocomplete(value, e.target.selectionStart);
 
     if (!socket || !activeChatId || !chatAllowed) return;
 
@@ -794,11 +1067,13 @@ const ChatWindow = ({
         type: 'audio',
         duration: uploaded.duration || durationSeconds,
         file: uploaded.file,
+        ...(replyingTo?._id ? { replyTo: replyingTo._id } : {}),
       };
 
+      setReplyingTo(null);
       sendVoiceSocketPayload(socketPayload, eventName);
     },
-    [clearSendError, sendVoiceSocketPayload, setRetryableSendError]
+    [clearSendError, replyingTo?._id, sendVoiceSocketPayload, setRetryableSendError]
   );
 
   // 7. Start voice recording with getUserMedia + MediaRecorder
@@ -961,6 +1236,9 @@ const ChatWindow = ({
           clearSendError();
           if (activeChatIdRef.current === targetChatId) {
             setText('');
+            setReplyingTo(null);
+            setPickedMentions([]);
+            setMentionQuery(null);
             if (hasUploadedMedia) clearPendingMedia();
             setMessages((prev) => {
               if (prev.some((m) => m._id === ack.message._id)) return prev;
@@ -996,7 +1274,14 @@ const ChatWindow = ({
   );
 
   const sendMediaOrText = useCallback(
-    async ({ targetChatId, groupMode, mediaItem, messageText }) => {
+    async ({
+      targetChatId,
+      groupMode,
+      mediaItem,
+      messageText,
+      replyToId = null,
+      mentionIds = [],
+    }) => {
       if (!targetChatId) return;
 
       setSending(true);
@@ -1006,6 +1291,8 @@ const ChatWindow = ({
         ...(groupMode ? { groupId: targetChatId } : { receiverId: targetChatId }),
         type: 'text',
         text: messageText,
+        ...(replyToId ? { replyTo: replyToId } : {}),
+        ...(groupMode && mentionIds.length > 0 ? { mentions: mentionIds } : {}),
       };
 
       const hadMedia = Boolean(mediaItem);
@@ -1027,6 +1314,8 @@ const ChatWindow = ({
             type: uploaded.type,
             text: messageText,
             file: uploaded.file,
+            ...(replyToId ? { replyTo: replyToId } : {}),
+            ...(groupMode && mentionIds.length > 0 ? { mentions: mentionIds } : {}),
           };
         } catch (err) {
           uploadAbortRef.current = null;
@@ -1049,6 +1338,8 @@ const ChatWindow = ({
                 groupMode,
                 mediaItem,
                 messageText,
+                replyToId,
+                mentionIds,
               })
           );
           return;
@@ -1075,12 +1366,20 @@ const ChatWindow = ({
 
     if (!pendingMedia && !trimmed) return;
 
+    const activeMentionIds = isGroup
+      ? pickedMentions
+          .filter((m) => trimmed.toLowerCase().includes(m.token.toLowerCase()))
+          .map((m) => m._id)
+      : [];
+
     stopTypingNow(activeChatId, isGroup);
     await sendMediaOrText({
       targetChatId: activeChatId,
       groupMode: isGroup,
       mediaItem: pendingMedia,
       messageText: trimmed,
+      replyToId: replyingTo?._id || null,
+      mentionIds: activeMentionIds,
     });
   };
 
@@ -1109,7 +1408,287 @@ const ChatWindow = ({
     setLightboxMedia({ ...msg.file, url, messageId: msg._id });
   };
 
+  const getSenderDisplayName = useCallback(
+    (msg) => {
+      if (!msg) return '';
+      const sid = typeof msg.sender === 'object' ? msg.sender?._id : msg.sender;
+      if (sid === user?._id) return 'You';
+      if (typeof msg.sender === 'object' && msg.sender?.name) return msg.sender.name;
+      if (!isGroup && selectedUser?.name) return selectedUser.name;
+      return 'Member';
+    },
+    [isGroup, selectedUser?.name, user?._id]
+  );
+
+  const triggerMessageHighlight = useCallback((targetId) => {
+    setHighlightedMsgId(targetId);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedMsgId('');
+    }, 1800);
+  }, []);
+
+  const jumpToMessage = useCallback(
+    async (targetMsgId) => {
+      if (!targetMsgId || !activeChatId) return;
+      const existingNode = messageNodeRefs.current.get(targetMsgId);
+      if (existingNode) {
+        existingNode.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        triggerMessageHighlight(targetMsgId);
+        return;
+      }
+
+      if (!hasMore) {
+        toast.info('Original message is not in this chat history.');
+        return;
+      }
+
+      try {
+        const aroundEndpoint = isGroup
+          ? `/api/groups/${activeChatId}/messages?around=${encodeURIComponent(targetMsgId)}&limit=${MESSAGES_PER_PAGE}`
+          : `/api/messages/${activeChatId}?around=${encodeURIComponent(targetMsgId)}&limit=${MESSAGES_PER_PAGE}`;
+        const aroundRes = await apiFetch(aroundEndpoint);
+        const targetPage = aroundRes?.pagination?.page || 1;
+        const maxSteps = Math.min(targetPage, page + 6);
+
+        let merged = [...messages];
+        let nextPageToLoad = page + 1;
+        let lastHasMore = Boolean(aroundRes?.pagination?.hasMore);
+
+        while (nextPageToLoad <= maxSteps) {
+          const ep = isGroup
+            ? `/api/groups/${activeChatId}/messages?page=${nextPageToLoad}&limit=${MESSAGES_PER_PAGE}`
+            : `/api/messages/${activeChatId}?page=${nextPageToLoad}&limit=${MESSAGES_PER_PAGE}`;
+          const pageData = await apiFetch(ep);
+          const batch = pageData?.messages || [];
+          const seenIds = new Set(merged.map((m) => m._id));
+          merged = [...batch.filter((m) => !seenIds.has(m._id)), ...merged];
+          lastHasMore = Boolean(pageData?.pagination?.hasMore);
+          if (merged.some((m) => m._id === targetMsgId) || !lastHasMore) break;
+          nextPageToLoad += 1;
+        }
+
+        const finalPage = nextPageToLoad > page ? nextPageToLoad : page;
+        if (merged.length > messages.length) {
+          setMessages(merged);
+          setPage(finalPage);
+          setHasMore(lastHasMore);
+        }
+
+        if (merged.some((m) => m._id === targetMsgId)) {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              const node = messageNodeRefs.current.get(targetMsgId);
+              if (node) {
+                node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                triggerMessageHighlight(targetMsgId);
+              }
+            });
+          });
+        } else {
+          toast.info('Scroll up to view that older message.');
+        }
+      } catch {
+        toast.info('Could not jump to that message right now.');
+      }
+    },
+    [activeChatId, hasMore, isGroup, messages, page, toast, triggerMessageHighlight]
+  );
+
+  const canDeleteMsgForEveryone = useCallback(
+    (msg) => {
+      if (!msg || msg.type === 'system' || msg.deletedForEveryone) return false;
+      const senderId = typeof msg.sender === 'object' ? msg.sender?._id : msg.sender;
+      if (isGroup && isGroupAdmin) return true;
+      if (senderId !== user?._id) return false;
+      const ageMs = Date.now() - new Date(msg.createdAt).getTime();
+      return ageMs <= DELETE_EVERYONE_WINDOW_MS;
+    },
+    [isGroup, isGroupAdmin, user?._id]
+  );
+
+  const openDeleteModalForIds = useCallback(
+    (ids = []) => {
+      const targetMsgs = ids
+        .map((id) => messages.find((m) => m._id === id))
+        .filter(Boolean);
+      if (targetMsgs.length === 0) return;
+      const allEligibleForEveryone = targetMsgs.every((m) => canDeleteMsgForEveryone(m));
+      setDeleteModalState({
+        ids: targetMsgs.map((m) => m._id),
+        canDeleteForEveryone: allEligibleForEveryone,
+      });
+    },
+    [canDeleteMsgForEveryone, messages]
+  );
+
+  const executeDelete = useCallback(
+    async (ids, scope) => {
+      if (!Array.isArray(ids) || ids.length === 0 || deletingMessages) return;
+      setDeletingMessages(true);
+      try {
+        if (ids.length === 1) {
+          await apiFetch(`/api/messages/${ids[0]}?scope=${scope}`, {
+            method: 'DELETE',
+          });
+        } else {
+          await apiFetch('/api/messages/bulk-delete', {
+            method: 'POST',
+            body: { messageIds: ids, scope },
+          });
+        }
+
+        const deletedSet = new Set(ids);
+        if (scope === 'me') {
+          setMessages((prev) => prev.filter((m) => !deletedSet.has(m._id)));
+          setLightboxMedia((prev) => (prev && deletedSet.has(prev.messageId) ? null : prev));
+        } else {
+          setLightboxMedia((prev) => (prev && deletedSet.has(prev.messageId) ? null : prev));
+          setMessages((prev) =>
+            prev.map((m) => {
+              let next = m;
+              if (deletedSet.has(m._id)) {
+                next = {
+                  ...m,
+                  type: 'text',
+                  text: 'This message was deleted',
+                  file: undefined,
+                  duration: 0,
+                  mentions: [],
+                  forwarded: false,
+                  deletedForEveryone: true,
+                };
+              }
+              if (next.replyTo && deletedSet.has(next.replyTo._id)) {
+                next = {
+                  ...next,
+                  replyTo: {
+                    ...next.replyTo,
+                    type: 'text',
+                    text: 'This message was deleted',
+                    fileName: '',
+                    deletedForEveryone: true,
+                  },
+                };
+              }
+              return next;
+            })
+          );
+        }
+
+        setDeleteModalState(null);
+        setSelectionMode(false);
+        setSelectedMsgIds([]);
+        toast.info(scope === 'everyone' ? 'Deleted for everyone.' : 'Deleted for you.');
+      } catch (err) {
+        toast.error(getFriendlyErrorMessage(err, 'Could not delete right now.'), {
+          action: {
+            label: 'Retry',
+            onClick: () => executeDelete(ids, scope),
+          },
+        });
+      } finally {
+        setDeletingMessages(false);
+      }
+    },
+    [deletingMessages, toast]
+  );
+
+  const handleTogglePin = useCallback(
+    async (msg, currentlyPinned) => {
+      if (!isGroup || !selectedGroup?._id || !msg?._id) return;
+      try {
+        const data = await apiFetch(
+          `/api/groups/${selectedGroup._id}/pins/${msg._id}`,
+          { method: currentlyPinned ? 'DELETE' : 'POST' }
+        );
+        if (data?.group) onGroupUpdated?.(data.group);
+        toast.success(currentlyPinned ? 'Message unpinned.' : 'Message pinned.');
+      } catch (err) {
+        toast.error(getFriendlyErrorMessage(err, 'Could not update pinned message.'));
+      }
+    },
+    [isGroup, onGroupUpdated, selectedGroup?._id, toast]
+  );
+
+  const handleCopyText = useCallback(
+    async (textValue) => {
+      if (!textValue) return;
+      try {
+        await navigator.clipboard.writeText(textValue);
+        toast.success('Copied text.');
+      } catch {
+        toast.error('Could not copy automatically.');
+      }
+    },
+    [toast]
+  );
+
+  const startBubbleLongPress = (msg) => {
+    if (selectionMode || msg.type === 'system') return;
+    if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+    longPressTimerRef.current = setTimeout(() => {
+      longPressTimerRef.current = null;
+      setActionMenuMsg(msg);
+    }, 450);
+  };
+
+  const cancelBubbleLongPress = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const toggleMessageSelection = (msgId) => {
+    setSelectedMsgIds((prev) =>
+      prev.includes(msgId) ? prev.filter((id) => id !== msgId) : [...prev, msgId]
+    );
+  };
+
+  const renderTextWithMentions = (msg) => {
+    const rawText = msg.text || '';
+    if (!rawText) return null;
+
+    const mentionHandleSet = new Set();
+    const myHandle = user?.username ? `@${user.username.toLowerCase()}` : '';
+    const myFirstToken = user?.name ? `@${user.name.split(/\s+/)[0].toLowerCase()}` : '';
+    let mentionsMe = false;
+
+    (msg.mentions || []).forEach((m) => {
+      if (m?._id === user?._id) mentionsMe = true;
+      if (m?.username) mentionHandleSet.add(`@${m.username.toLowerCase()}`);
+      if (m?.name) mentionHandleSet.add(`@${m.name.split(/\s+/)[0].toLowerCase()}`);
+    });
+
+    if (mentionHandleSet.size === 0 && !rawText.includes('@')) {
+      return rawText;
+    }
+
+    const parts = rawText.split(/(@[a-zA-Z0-9_]{2,32})/g);
+    return parts.map((part, idx) => {
+      if (!part.startsWith('@')) return part;
+      const lower = part.toLowerCase();
+      const isMe = (myHandle && lower === myHandle) || (mentionsMe && lower === myFirstToken);
+      const isMention = isMe || mentionHandleSet.has(lower);
+      if (!isMention) return part;
+      return (
+        <span key={idx} className={`mention-token ${isMe ? 'me' : ''}`}>
+          {part}
+        </span>
+      );
+    });
+  };
+
   const renderMessageContent = (msg) => {
+    if (msg.deletedForEveryone) {
+      return (
+        <div className="msg-text msg-deleted-text">
+          This message was deleted
+        </div>
+      );
+    }
+
     const msgType = msg.type || 'text';
     const senderId = typeof msg.sender === 'object' ? msg.sender?._id : msg.sender;
     const isMine = senderId === user._id;
@@ -1122,6 +1701,19 @@ const ChatWindow = ({
 
     return (
       <>
+        {msg.forwarded && <div className="msg-forwarded-tag">Forwarded</div>}
+
+        {msg.replyTo?._id && (
+          <button
+            type="button"
+            className="msg-reply-quote"
+            onClick={() => jumpToMessage(msg.replyTo._id)}
+          >
+            <div className="msg-reply-author">{getSenderDisplayName(msg.replyTo)}</div>
+            <div className="msg-reply-snippet">{getMessageSnippet(msg.replyTo)}</div>
+          </button>
+        )}
+
         {isUnavailable && (
           <div className="msg-file-unavailable" role="status">
             <span className="msg-unavailable-icon" aria-hidden="true">
@@ -1217,7 +1809,7 @@ const ChatWindow = ({
           </div>
         )}
 
-        {msg.text && <div className="msg-text">{msg.text}</div>}
+        {msg.text && <div className="msg-text">{renderTextWithMentions(msg)}</div>}
       </>
     );
   };
@@ -1233,6 +1825,10 @@ const ChatWindow = ({
   }
 
   const isOnline = !isGroup && chatAllowed && onlineUserIds.has(selectedUser._id);
+  const safePinIdx = pinnedItems.length > 0 ? activePinIndex % pinnedItems.length : 0;
+  const activePin = pinnedItems[safePinIdx] || null;
+  const mentionsMeFilter = (msg) =>
+    Boolean((msg.mentions || []).some((m) => m?._id === user?._id));
 
   return (
     <main className="chat-window">
@@ -1244,6 +1840,7 @@ const ChatWindow = ({
         isOnline={isOnline}
         chatAllowed={chatAllowed}
         isPartnerTyping={isPartnerTyping}
+        partnerTypingText={partnerTypingText}
         onBack={onBack}
         otherUnreadCount={otherUnreadCount}
         menuRef={menuRef}
@@ -1259,6 +1856,73 @@ const ChatWindow = ({
           }
         }}
       />
+
+      {/* Multi-select delete toolbar */}
+      {selectionMode && (
+        <div className="multi-select-bar" role="region" aria-label="Selected messages">
+          <span className="multi-select-count">
+            {selectedMsgIds.length} selected
+          </span>
+          <div className="multi-select-actions">
+            <button
+              type="button"
+              className="action-btn action-muted"
+              onClick={() => {
+                setSelectionMode(false);
+                setSelectedMsgIds([]);
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="action-btn action-danger"
+              disabled={selectedMsgIds.length === 0}
+              onClick={() => openDeleteModalForIds(selectedMsgIds)}
+            >
+              Delete
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Pinned messages banner (groups, up to 3) */}
+      {!selectionMode && isGroup && activePin?.message?._id && (
+        <div className="pinned-banner" role="region" aria-label="Pinned messages">
+          <button
+            type="button"
+            className="pinned-banner-jump"
+            onClick={() => {
+              jumpToMessage(activePin.message._id);
+              if (pinnedItems.length > 1) {
+                setActivePinIndex((prev) => (prev + 1) % pinnedItems.length);
+              }
+            }}
+          >
+            <span className="pinned-banner-icon" aria-hidden="true">📌</span>
+            <div className="pinned-banner-copy">
+              <div className="pinned-banner-label">
+                Pinned{pinnedItems.length > 1 ? ` (${safePinIdx + 1}/${pinnedItems.length})` : ''}
+              </div>
+              <div className="pinned-banner-text">
+                {getMessageSnippet(activePin.message)}
+              </div>
+            </div>
+          </button>
+
+          {canPinInGroup && (
+            <button
+              type="button"
+              className="icon-btn pinned-unpin-btn"
+              onClick={() => handleTogglePin(activePin.message, true)}
+              aria-label="Unpin message"
+              title="Unpin message"
+            >
+              &times;
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Messages area */}
       <div className="messages-area" ref={messagesContainerRef}>
@@ -1329,8 +1993,50 @@ const ChatWindow = ({
                     <div className="date-divider">{msg.text}</div>
                   )
                 ) : (
-                  <div className={`message-row ${isMine ? 'mine' : 'theirs'}`}>
-                    <div className="message-bubble">
+                  <div
+                    ref={(el) => {
+                      if (el) messageNodeRefs.current.set(msg._id, el);
+                      else messageNodeRefs.current.delete(msg._id);
+                    }}
+                    className={`message-row ${isMine ? 'mine' : 'theirs'} ${
+                      highlightedMsgId === msg._id ? 'msg-highlighted' : ''
+                    } ${selectionMode && selectedMsgIds.includes(msg._id) ? 'msg-selected' : ''}`}
+                    onClick={
+                      selectionMode ? () => toggleMessageSelection(msg._id) : undefined
+                    }
+                  >
+                    {selectionMode && (
+                      <input
+                        type="checkbox"
+                        className="msg-select-checkbox"
+                        checked={selectedMsgIds.includes(msg._id)}
+                        onChange={() => toggleMessageSelection(msg._id)}
+                        onClick={(e) => e.stopPropagation()}
+                        aria-label="Select message"
+                      />
+                    )}
+                    <div
+                      className={`message-bubble ${
+                        mentionsMeFilter(msg) && !msg.deletedForEveryone ? 'mentions-me' : ''
+                      }`}
+                      onTouchStart={() => startBubbleLongPress(msg)}
+                      onTouchMove={cancelBubbleLongPress}
+                      onTouchEnd={cancelBubbleLongPress}
+                      onTouchCancel={cancelBubbleLongPress}
+                    >
+                      {!selectionMode && (
+                        <button
+                          type="button"
+                          className="msg-menu-trigger"
+                          aria-label="Message options"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setActionMenuMsg(msg);
+                          }}
+                        >
+                          &#8942;
+                        </button>
+                      )}
                       {isGroup && !isMine && msg.sender?.name && (
                         msg.sender?._id ? (
                           <button
@@ -1351,13 +2057,32 @@ const ChatWindow = ({
                       )}
                       {renderMessageContent(msg)}
                       <div className="message-meta">
+                        {isGroup && pinnedMessageIdSet.has(msg._id) && !msg.deletedForEveryone && (
+                          <span className="msg-pin-tag" title="Pinned">
+                            📌
+                          </span>
+                        )}
                         <span>{formatMessageTime(msg.createdAt)}</span>
-                        {!isGroup && isMine && (
+                        {!isGroup && isMine && !msg.deletedForEveryone && (
                           <span
                             className={`ticks ${msg.seen ? 'seen' : ''}`}
                             title={msg.seen ? 'Seen' : 'Sent'}
                           >
                             {msg.seen ? '✓✓' : '✓'}
+                          </span>
+                        )}
+                        {isGroup && isMine && !msg.deletedForEveryone && (
+                          <span
+                            className={`ticks ${(msg.seenCount || 0) > 0 ? 'seen' : ''}`}
+                            title={
+                              (msg.seenCount || 0) > 0
+                                ? `Seen by ${msg.seenCount}`
+                                : (msg.deliveredCount || 0) > 0
+                                ? 'Delivered'
+                                : 'Sent'
+                            }
+                          >
+                            {(msg.seenCount || 0) > 0 || (msg.deliveredCount || 0) > 0 ? '✓✓' : '✓'}
                           </span>
                         )}
                       </div>
@@ -1541,13 +2266,63 @@ const ChatWindow = ({
             Cancel
           </button>
         </div>
+      ) : groupAdminOnlyMessage ? (
+        <div className="chat-disabled-hint" role="status">
+          Only admins can send messages
+        </div>
       ) : (
-        <form className="chat-input-bar" onSubmit={handleSend}>
+        <div className="composer-shell">
+          {/* @mention suggestions list (group chats) */}
+          {isGroup && mentionQuery && mentionCandidates.length > 0 && !groupAdminOnlyMessage && (
+            <div className="mention-picker" role="listbox" aria-label="Mention group member">
+              {mentionCandidates.map((memberUser, idx) => (
+                <button
+                  key={memberUser._id}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === mentionActiveIdx}
+                  className={`mention-option ${idx === mentionActiveIdx ? 'active' : ''}`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    insertMention(memberUser);
+                  }}
+                >
+                  <Avatar user={memberUser} size={30} />
+                  <span className="mention-option-name">{memberUser.name}</span>
+                  {memberUser.username && (
+                    <span className="mention-option-handle">@{memberUser.username}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Quoted Reply Bar */}
+          {replyingTo && (
+            <div className="composer-reply-bar" role="region" aria-label="Replying to message">
+              <div className="composer-reply-copy">
+                <div className="msg-reply-author">
+                  Replying to {getSenderDisplayName(replyingTo)}
+                </div>
+                <div className="msg-reply-snippet">{getMessageSnippet(replyingTo)}</div>
+              </div>
+              <button
+                type="button"
+                className="icon-btn composer-reply-close"
+                onClick={() => setReplyingTo(null)}
+                aria-label="Cancel reply"
+              >
+                &times;
+              </button>
+            </div>
+          )}
+
+          <form className="chat-input-bar" onSubmit={handleSend}>
           <div className="attach-wrap" ref={attachMenuRef}>
             <button
               type="button"
               className="icon-btn attach-btn"
-              disabled={!chatAllowed || isUploading || preparingMedia}
+              disabled={!canSendInChat || isUploading || preparingMedia}
               onClick={() => setAttachMenuOpen((prev) => !prev)}
               aria-label="Attach file"
               aria-expanded={attachMenuOpen}
@@ -1589,6 +2364,7 @@ const ChatWindow = ({
           </div>
 
           <input
+            ref={composerInputRef}
             type="text"
             className="chat-input"
             placeholder={
@@ -1600,15 +2376,16 @@ const ChatWindow = ({
             }
             value={text}
             onChange={handleInputChange}
+            onKeyDown={handleComposerKeyDown}
             maxLength={pendingMedia ? 1000 : 4000}
-            disabled={!chatAllowed || isUploading}
+            disabled={!canSendInChat || isUploading}
           />
 
           {showSendButton ? (
             <button
               type="submit"
               className="send-btn"
-              disabled={sending || preparingMedia || !isConnected || !chatAllowed}
+              disabled={sending || preparingMedia || !isConnected || !canSendInChat}
               aria-label="Send message"
             >
               <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
@@ -1619,7 +2396,7 @@ const ChatWindow = ({
             <button
               type="button"
               className="send-btn mic-btn"
-              disabled={sending || preparingMedia || !isConnected || !chatAllowed}
+              disabled={sending || preparingMedia || !isConnected || !canSendInChat}
               onClick={handleStartRecording}
               aria-label="Record voice message"
               title="Record voice message"
@@ -1632,7 +2409,8 @@ const ChatWindow = ({
               </svg>
             </button>
           )}
-        </form>
+          </form>
+        </div>
       )}
 
       {/* Fullscreen Image Lightbox */}
@@ -1684,11 +2462,86 @@ const ChatWindow = ({
         </div>
       )}
 
-      <GroupMembersSheet
+      <MessageActionSheet
+        message={actionMenuMsg}
+        isOpen={Boolean(actionMenuMsg)}
+        isGroup={isGroup}
+        isMine={
+          Boolean(
+            actionMenuMsg &&
+              ((typeof actionMenuMsg.sender === 'object'
+                ? actionMenuMsg.sender?._id
+                : actionMenuMsg.sender) === user?._id)
+          )
+        }
+        canPin={canPinInGroup}
+        isPinned={Boolean(actionMenuMsg && pinnedMessageIdSet.has(actionMenuMsg._id))}
+        canViewInfo={Boolean(
+          actionMenuMsg &&
+            (((typeof actionMenuMsg.sender === 'object'
+              ? actionMenuMsg.sender?._id
+              : actionMenuMsg.sender) === user?._id) ||
+              (isGroup && isGroupAdmin))
+        )}
+        onClose={() => setActionMenuMsg(null)}
+        onReply={(msg) => {
+          setReplyingTo(msg);
+          requestAnimationFrame(() => composerInputRef.current?.focus());
+        }}
+        onCopy={handleCopyText}
+        onForward={(msg) => setForwardModalMsg(msg)}
+        onTogglePin={handleTogglePin}
+        onInfo={(msg) => setInfoModalMsg(msg)}
+        onSelectMultiple={(firstMsgId) => {
+          setSelectionMode(true);
+          setSelectedMsgIds([firstMsgId]);
+        }}
+        onDelete={(msg) => openDeleteModalForIds([msg._id])}
+      />
+
+      <DeleteConfirmModal
+        isOpen={Boolean(deleteModalState)}
+        count={deleteModalState?.ids?.length || 1}
+        canDeleteForEveryone={Boolean(deleteModalState?.canDeleteForEveryone)}
+        deleting={deletingMessages}
+        onCancel={() => !deletingMessages && setDeleteModalState(null)}
+        onDeleteForMe={() =>
+          deleteModalState?.ids && executeDelete(deleteModalState.ids, 'me')
+        }
+        onDeleteForEveryone={() =>
+          deleteModalState?.ids && executeDelete(deleteModalState.ids, 'everyone')
+        }
+      />
+
+      <MessageInfoSheet
+        message={infoModalMsg}
+        isOpen={Boolean(infoModalMsg)}
+        onClose={() => setInfoModalMsg(null)}
+      />
+
+      <ForwardMessageModal
+        message={forwardModalMsg}
+        contacts={contacts}
+        groups={groups}
+        isOpen={Boolean(forwardModalMsg)}
+        onClose={() => setForwardModalMsg(null)}
+      />
+
+      <GroupInfoSheet
         group={selectedGroup}
+        contacts={contacts}
         isOpen={Boolean(isGroup && groupSheetOpen)}
         onClose={() => setGroupSheetOpen(false)}
         returnFocusRef={headerProfileTriggerRef}
+        onGroupUpdated={onGroupUpdated}
+        onGroupLeft={(leftGroupId) => {
+          setGroupSheetOpen(false);
+          onGroupRemoved?.(leftGroupId);
+        }}
+        onGroupDeleted={(deletedGroupId) => {
+          setGroupSheetOpen(false);
+          onGroupRemoved?.(deletedGroupId);
+        }}
         onSelectMember={(memberId) => {
           setGroupSheetOpen(false);
           setProfileSheetState({ userId: memberId, fromGroup: true });

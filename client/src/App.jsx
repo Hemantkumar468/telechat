@@ -12,6 +12,7 @@ import Login from './pages/Login';
 import ChatPage from './pages/ChatPage';
 import Profile from './pages/Profile';
 import BlockedUsers from './pages/BlockedUsers';
+import JoinGroupPage from './pages/JoinGroupPage';
 import NotFound from './pages/NotFound';
 
 function App() {
@@ -26,6 +27,7 @@ function App() {
                 <CallModal />
                 <Routes>
                   <Route path="/login" element={<Login />} />
+                  <Route path="/join/:token" element={<JoinGroupPage />} />
 
                   <Route
                     path="/chat"

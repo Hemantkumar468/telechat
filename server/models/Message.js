@@ -25,6 +25,21 @@ const callMetaSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const receiptEntrySchema = new mongoose.Schema(
+  {
+    user: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+    },
+    at: {
+      type: Date,
+      default: Date.now,
+    },
+  },
+  { _id: false }
+);
+
 const messageSchema = new mongoose.Schema({
   sender: {
     type: mongoose.Schema.Types.ObjectId,
@@ -94,6 +109,48 @@ const messageSchema = new mongoose.Schema({
   seen: {
     type: Boolean,
     default: false,
+  },
+  replyTo: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Message',
+    default: null,
+  },
+  mentions: [
+    {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+    },
+  ],
+  forwarded: {
+    type: Boolean,
+    default: false,
+  },
+  deliveredTo: {
+    type: [receiptEntrySchema],
+    default: [],
+  },
+  seenBy: {
+    type: [receiptEntrySchema],
+    default: [],
+  },
+  deletedFor: [
+    {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+    },
+  ],
+  deletedForEveryone: {
+    type: Boolean,
+    default: false,
+  },
+  deletedAt: {
+    type: Date,
+    default: null,
+  },
+  deletedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null,
   },
   createdAt: {
     type: Date,

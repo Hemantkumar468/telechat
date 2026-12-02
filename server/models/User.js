@@ -60,6 +60,20 @@ const userSchema = new mongoose.Schema({
       ref: 'User',
     },
   ],
+  mutedGroups: [
+    {
+      _id: false,
+      group: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Group',
+        required: true,
+      },
+      mutedUntil: {
+        type: Date,
+        default: null,
+      },
+    },
+  ],
   pushSubscriptions: {
     type: [
       {

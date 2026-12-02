@@ -7,6 +7,19 @@ const router = express.Router();
 const getClientUrl = () =>
   (process.env.CLIENT_URL || 'http://localhost:5173').replace(/\/+$/, '');
 
+// Allow only safe internal invite redirect paths after Google OAuth (never open redirects)
+const sanitizePostLoginPath = (rawNext) => {
+  if (typeof rawNext !== 'string') return '';
+  const trimmed = rawNext.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) {
+    return '';
+  }
+  if (/^\/join\/[A-Za-z0-9_-]{16,64}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return '';
+};
+
 /**
  * Shared cookie configuration used when setting AND clearing the JWT cookie.
  * Browsers require matching path, sameSite, and secure flags to clear a cookie.
@@ -27,6 +40,17 @@ const getTokenCookieOptions = () => {
 // @desc    Redirects the user to Google's OAuth 2.0 consent screen
 router.get(
   '/google',
+  (req, res, next) => {
+    const safeNext = sanitizePostLoginPath(req.query?.next);
+    if (req.session) {
+      if (safeNext) {
+        req.session.oauthNext = safeNext;
+      } else {
+        delete req.session.oauthNext;
+      }
+    }
+    next();
+  },
   passport.authenticate('google', {
     scope: ['profile', 'email'],
     session: false,
@@ -64,6 +88,9 @@ router.get(
       maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
     });
 
+    const safeNext = sanitizePostLoginPath(req.session?.oauthNext) || '/chat';
+    const targetRedirectUrl = `${getClientUrl()}${safeNext}`;
+
     // Clean up any temporary session used during handshake
     if (req.session) {
       const isProduction = process.env.NODE_ENV === 'production';
@@ -74,10 +101,10 @@ router.get(
           secure: isProduction,
           sameSite: isProduction ? 'none' : 'lax',
         });
-        res.redirect(`${getClientUrl()}/chat`);
+        res.redirect(targetRedirectUrl);
       });
     } else {
-      res.redirect(`${getClientUrl()}/chat`);
+      res.redirect(targetRedirectUrl);
     }
   }
 );

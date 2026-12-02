@@ -77,4 +77,21 @@ const protect = async (req, res, next) => {
   }
 };
 
-module.exports = { protect, verifyTokenAndGetUser };
+/**
+ * Optional auth middleware for semi-public preview routes (attaches req.user if signed in, or null).
+ */
+const optionalProtect = async (req, res, next) => {
+  const token = req.cookies?.token;
+  if (!token) {
+    req.user = null;
+    return next();
+  }
+  try {
+    req.user = await verifyTokenAndGetUser(token);
+  } catch {
+    req.user = null;
+  }
+  return next();
+};
+
+module.exports = { protect, optionalProtect, verifyTokenAndGetUser };

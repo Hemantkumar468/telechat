@@ -10,6 +10,7 @@ const ChatHeader = ({
   isOnline,
   chatAllowed,
   isPartnerTyping,
+  partnerTypingText = '',
   onBack,
   otherUnreadCount = 0,
   menuRef,
@@ -25,10 +26,10 @@ const ChatHeader = ({
 
   const statusText = !chatAllowed
     ? 'unavailable'
-    : isGroup
-    ? `${memberCount} members`
     : isPartnerTyping
-    ? 'typing...'
+    ? partnerTypingText || 'typing...'
+    : isGroup
+    ? `${memberCount} ${memberCount === 1 ? 'member' : 'members'}`
     : isOnline
     ? 'online'
     : 'offline';

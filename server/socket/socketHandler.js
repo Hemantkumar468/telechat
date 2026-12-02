@@ -6,7 +6,20 @@ const Group = require('../models/Group');
 const { verifyTokenAndGetUser } = require('../middleware/authMiddleware');
 const { canUsersChat, getBlockedUserIdsFor } = require('../utils/relationship');
 const { validateOutgoingMessageContent } = require('../utils/mediaValidation');
-const { getGroupRoomName, isUserGroupMember } = require('../utils/groupHelpers');
+const {
+  getGroupRoomName,
+  getGroupMuteStatusForUser,
+  getMemberEntry,
+  normalizeGroupSettings,
+} = require('../utils/groupHelpers');
+const {
+  REPLY_SELECT_FIELDS,
+  USER_POPULATE_FIELDS,
+  formatMessageForViewer,
+  populateMessageRelations,
+  validateReplyAndMentions,
+  markGroupMessagesSeenForUser,
+} = require('../utils/messageHelpers');
 const { hydrateMessageMedia, hydrateAvatarUrls } = require('../utils/s3Media');
 const { ERROR_CODES } = require('../utils/AppError');
 const {
@@ -282,6 +295,25 @@ const initializeSocket = (io) => {
           );
         }
 
+        let replyTo = null;
+        try {
+          const validatedRefs = await validateReplyAndMentions({
+            replyToId: payload.replyTo,
+            text: validatedContent.text,
+            receiverId,
+            senderId,
+          });
+          replyTo = validatedRefs.replyTo;
+        } catch (refErr) {
+          return sendSocketError(
+            socket,
+            ack,
+            refErr.code || ERROR_CODES.VALIDATION_ERROR,
+            refErr.message
+          );
+        }
+
+        const now = new Date();
         // Save to MongoDB BEFORE emitting to any socket room
         const savedMessage = await Message.create({
           sender: senderId,
@@ -290,16 +322,30 @@ const initializeSocket = (io) => {
           text: validatedContent.text,
           ...(validatedContent.file && { file: validatedContent.file }),
           ...(validatedContent.duration > 0 && { duration: validatedContent.duration }),
+          ...(replyTo && { replyTo }),
+          deliveredTo: isUserOnline(receiverId) ? [{ user: receiverId, at: now }] : [],
           seen: false,
         });
 
-        const messageData = await hydrateMessageMedia(savedMessage);
+        if (replyTo) {
+          await savedMessage.populate({
+            path: 'replyTo',
+            select: REPLY_SELECT_FIELDS,
+            populate: { path: 'sender', select: USER_POPULATE_FIELDS },
+          });
+        }
+
+        const rawSaved = savedMessage.toObject();
+        const [senderMessageData, receiverMessageData] = await Promise.all([
+          formatMessageForViewer(rawSaved, senderId),
+          formatMessageForViewer(rawSaved, receiverId),
+        ]);
 
         // Deliver to receiver's private room and sync across all sender tabs
-        io.to(receiverId).emit('message:receive', messageData);
-        io.to(senderId).emit('message:receive', messageData);
+        io.to(receiverId).emit('message:receive', receiverMessageData);
+        io.to(senderId).emit('message:receive', senderMessageData);
 
-        return ack({ success: true, message: messageData });
+        return ack({ success: true, message: senderMessageData });
       } catch (error) {
         console.error('Socket message:send error:', error.message);
         return sendSocketError(
@@ -348,9 +394,9 @@ const initializeSocket = (io) => {
           );
         }
 
-        // Re-check group membership in MongoDB (handles removed/left users still connected)
+        // Re-check group membership AND admin-only message setting in MongoDB
         const groupDoc = await Group.findOne({ _id: groupId, 'members.user': senderId })
-          .select('members')
+          .select('name members settings')
           .lean();
         if (!groupDoc) {
           return sendSocketError(
@@ -361,6 +407,42 @@ const initializeSocket = (io) => {
           );
         }
 
+        const senderMember = getMemberEntry(groupDoc, senderId);
+        const groupSettings = normalizeGroupSettings(groupDoc.settings);
+        if (groupSettings.onlyAdminsCanMessage && senderMember?.role !== 'admin') {
+          return sendSocketError(
+            socket,
+            ack,
+            ERROR_CODES.NOT_ALLOWED,
+            'Only group admins can send messages in this group.'
+          );
+        }
+
+        let validatedRefs;
+        try {
+          validatedRefs = await validateReplyAndMentions({
+            replyToId: payload.replyTo,
+            mentionIds: payload.mentions,
+            text: validatedContent.text,
+            groupId,
+            senderId,
+            groupMembers: groupDoc.members,
+          });
+        } catch (refErr) {
+          return sendSocketError(
+            socket,
+            ack,
+            refErr.code || ERROR_CODES.VALIDATION_ERROR,
+            refErr.message
+          );
+        }
+
+        const memberIds = (groupDoc.members || []).map((m) => m.user.toString());
+        const onlineMemberIds = memberIds.filter(
+          (mid) => mid !== senderId && onlineUsers.has(mid)
+        );
+        const now = new Date();
+
         // Save to MongoDB BEFORE emitting to group room
         const savedMessage = await Message.create({
           sender: senderId,
@@ -369,29 +451,27 @@ const initializeSocket = (io) => {
           text: validatedContent.text,
           ...(validatedContent.file && { file: validatedContent.file }),
           ...(validatedContent.duration > 0 && { duration: validatedContent.duration }),
+          ...(validatedRefs.replyTo && { replyTo: validatedRefs.replyTo }),
+          ...(validatedRefs.mentions.length > 0 && { mentions: validatedRefs.mentions }),
+          deliveredTo: onlineMemberIds.map((mid) => ({ user: mid, at: now })),
           seen: false,
         });
 
-        await savedMessage.populate(
-          'sender',
-          'name username bio email avatar avatarKey lastSeen settings createdAt'
-        );
-        const rawSender = savedMessage.sender;
-        const baseMessage = await hydrateMessageMedia(savedMessage);
+        await populateMessageRelations(savedMessage);
+        const rawSaved = savedMessage.toObject();
 
-        const memberIds = (groupDoc.members || []).map((m) => m.user.toString());
-        const onlineMemberIds = memberIds.filter(
-          (mid) => mid !== senderId && onlineUsers.has(mid)
-        );
-
-        const [senderContactSet, senderBlockedIds, recipientDocs] = await Promise.all([
+        const [senderContactSet, senderBlockedIds, senderDoc, recipientDocs] = await Promise.all([
           getAcceptedContactIdSet(senderId),
           getBlockedUserIdsFor(senderId),
+          User.findById(senderId).select('settings').lean(),
           onlineMemberIds.length > 0
-            ? User.find({ _id: { $in: onlineMemberIds } }).select('settings').lean()
+            ? User.find({ _id: { $in: onlineMemberIds } }).select('settings mutedGroups').lean()
             : Promise.resolve([]),
         ]);
         const blockedSet = new Set(senderBlockedIds);
+        const recipientById = new Map(
+          recipientDocs.map((doc) => [doc._id.toString(), doc])
+        );
         const viewerPrivacyById = new Map(
           recipientDocs.map((doc) => [
             doc._id.toString(),
@@ -399,27 +479,41 @@ const initializeSocket = (io) => {
           ])
         );
 
-        const senderMessageData = {
-          ...baseMessage,
-          sender: formatUserForViewer(rawSender, { isSelf: true }),
-        };
-        await hydrateAvatarUrls(senderMessageData);
+        const senderMessageData = await formatMessageForViewer(rawSaved, senderId, {
+          contactSet: senderContactSet,
+          blockedSet,
+          viewerPrivacy: normalizeSettings(senderDoc?.settings).privacy,
+        });
         io.to(senderId).emit('group:message:receive', senderMessageData);
 
         await Promise.all(
           onlineMemberIds.map(async (viewerId) => {
-            const memberPayload = {
-              ...baseMessage,
-              sender: formatUserForViewer(rawSender, {
-                isContact: senderContactSet.has(viewerId),
-                isBlocked: blockedSet.has(viewerId),
-                viewerPrivacy: viewerPrivacyById.get(viewerId),
-              }),
-            };
-            await hydrateAvatarUrls(memberPayload);
+            const memberPayload = await formatMessageForViewer(rawSaved, viewerId, {
+              contactSet: senderContactSet,
+              blockedSet,
+              viewerPrivacy: viewerPrivacyById.get(viewerId),
+            });
             io.to(viewerId).emit('group:message:receive', memberPayload);
           })
         );
+
+        // Notify mentioned group members who are currently online (except sender)
+        const mentionedTargets = validatedRefs.mentions.filter(
+          (uid) => uid !== senderId && onlineUsers.has(uid)
+        );
+        mentionedTargets.forEach((uid) => {
+          const recDoc = recipientById.get(uid);
+          const muteInfo = getGroupMuteStatusForUser(recDoc, groupId);
+          io.to(uid).emit('group:mention', {
+            groupId,
+            groupName: groupDoc.name,
+            messageId: savedMessage._id.toString(),
+            senderId,
+            senderName: socket.user.name,
+            muted: Boolean(muteInfo.isMuted),
+            previewText: validatedContent.text ? validatedContent.text.slice(0, 120) : '',
+          });
+        });
 
         return ack({ success: true, message: senderMessageData });
       } catch (error) {
@@ -433,15 +527,23 @@ const initializeSocket = (io) => {
       }
     });
 
-    // 5. Group typing indicators
+    // 5. Group typing indicators (respects membership & onlyAdminsCanMessage)
     socket.on('group:typing', async (payload) => {
       const groupId = payload?.groupId;
       if (typeof groupId !== 'string' || !mongoose.Types.ObjectId.isValid(groupId)) {
         return;
       }
 
-      const isMember = await isUserGroupMember(groupId, userId);
-      if (!isMember) return;
+      const groupDoc = await Group.findOne({ _id: groupId, 'members.user': userId })
+        .select('members settings')
+        .lean();
+      if (!groupDoc) return;
+
+      const member = getMemberEntry(groupDoc, userId);
+      const groupSettings = normalizeGroupSettings(groupDoc.settings);
+      if (groupSettings.onlyAdminsCanMessage && member?.role !== 'admin') {
+        return;
+      }
 
       const isTyping = payload?.isTyping === undefined ? true : Boolean(payload.isTyping);
 
@@ -451,6 +553,31 @@ const initializeSocket = (io) => {
         userName: socket.user.name,
         isTyping,
       });
+    });
+
+    // Reject unauthorized direct socket attempts to edit group info/settings
+    socket.on('group:update', async (payload, callback) => {
+      const ack = typeof callback === 'function' ? callback : () => {};
+      const groupId = payload?.groupId;
+      if (typeof groupId !== 'string' || !mongoose.Types.ObjectId.isValid(groupId)) {
+        return sendSocketError(socket, ack, ERROR_CODES.VALIDATION_ERROR, 'Please pick a valid group.');
+      }
+      const groupDoc = await Group.findOne({ _id: groupId, 'members.user': userId })
+        .select('members settings')
+        .lean();
+      if (!groupDoc) {
+        return sendSocketError(socket, ack, ERROR_CODES.NOT_ALLOWED, 'You are not a member of this group.');
+      }
+      const member = getMemberEntry(groupDoc, userId);
+      const settings = normalizeGroupSettings(groupDoc.settings);
+      const touchesSettings = payload?.settings !== undefined;
+      if (touchesSettings && member?.role !== 'admin') {
+        return sendSocketError(socket, ack, ERROR_CODES.NOT_ALLOWED, 'Only group admins can change group settings.');
+      }
+      if (settings.onlyAdminsCanEditInfo && member?.role !== 'admin') {
+        return sendSocketError(socket, ack, ERROR_CODES.NOT_ALLOWED, 'Only group admins can edit group info.');
+      }
+      return ack({ success: true });
     });
 
     // 6. 1-to-1 Typing indicators
@@ -498,17 +625,24 @@ const initializeSocket = (io) => {
           );
         }
 
+        const now = new Date();
         const result = await Message.updateMany(
           {
             sender: senderId,
             receiver: userId,
             seen: false,
           },
-          { $set: { seen: true } }
+          {
+            $set: { seen: true },
+            $push: {
+              seenBy: { user: userId, at: now },
+              deliveredTo: { user: userId, at: now },
+            },
+          }
         );
 
         if (result.modifiedCount > 0) {
-          io.to(senderId).emit('message:seen', { byUserId: userId });
+          io.to(senderId).emit('message:seen', { byUserId: userId, seenAt: now });
         }
 
         return ack({ success: true, modifiedCount: result.modifiedCount });
@@ -519,6 +653,41 @@ const initializeSocket = (io) => {
           ack,
           ERROR_CODES.SERVER_ERROR,
           'Could not update read status.'
+        );
+      }
+    });
+
+    // 7b. Real-time seen receipts for group messages
+    socket.on('group:message:seen', async (payload, callback) => {
+      const ack = typeof callback === 'function' ? callback : () => { };
+      try {
+        const groupId = payload?.groupId;
+        if (typeof groupId !== 'string' || !mongoose.Types.ObjectId.isValid(groupId)) {
+          return sendSocketError(
+            socket,
+            ack,
+            ERROR_CODES.VALIDATION_ERROR,
+            'Please choose a valid group.'
+          );
+        }
+
+        const result = await markGroupMessagesSeenForUser({
+          groupId,
+          viewerUserId: userId,
+          io,
+        });
+
+        return ack({
+          success: true,
+          modifiedCount: result.messageIds.length,
+          messageIds: result.messageIds,
+        });
+      } catch (error) {
+        return sendSocketError(
+          socket,
+          ack,
+          error.code || ERROR_CODES.SERVER_ERROR,
+          error.message || 'Could not update group read status.'
         );
       }
     });

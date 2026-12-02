@@ -3,6 +3,7 @@ const {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
+  CopyObjectCommand,
   DeleteObjectCommand,
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
@@ -75,6 +76,9 @@ const buildChatObjectKey = (userId, ext = '') =>
 const buildAvatarObjectKey = (userId, ext = '') =>
   `${S3_KEY_PREFIX}avatars/${userId.toString()}/${crypto.randomUUID()}${ext}`;
 
+const buildGroupAvatarObjectKey = (targetId, ext = '') =>
+  `${S3_KEY_PREFIX}groups/${targetId.toString()}/${crypto.randomUUID()}${ext}`;
+
 /**
  * Uploads an in-memory Buffer to the private S3 bucket using PutObjectCommand.
  */
@@ -131,6 +135,48 @@ const getPresignedGetUrl = async (key, { expiresIn = PRESIGNED_URL_TTL_SECONDS }
 };
 
 /**
+ * Copies an existing private S3 object to a new key (used when forwarding files so deletes remain independent).
+ */
+const copyObjectInS3 = async (sourceKey, destinationKey, contentType = '') => {
+  if (!sourceKey || !destinationKey || !isS3Configured()) {
+    throw new AppError(
+      'File storage is temporarily unavailable. Please try again later.',
+      500,
+      ERROR_CODES.UPLOAD_FAILED
+    );
+  }
+
+  const client = getS3Client();
+  const bucket = process.env.S3_BUCKET.trim();
+  const encodedSource = `${bucket}/${sourceKey
+    .split('/')
+    .map((part) => encodeURIComponent(part))
+    .join('/')}`;
+
+  try {
+    await client.send(
+      new CopyObjectCommand({
+        Bucket: bucket,
+        CopySource: encodedSource,
+        Key: destinationKey,
+        ...(contentType ? { ContentType: contentType, MetadataDirective: 'REPLACE' } : {}),
+      })
+    );
+    return { key: destinationKey };
+  } catch (error) {
+    console.error('AWS S3 copy error:', {
+      name: error?.name,
+      message: error?.message,
+    });
+    throw new AppError(
+      'Could not forward this file right now. Please try again.',
+      502,
+      ERROR_CODES.UPLOAD_FAILED
+    );
+  }
+};
+
+/**
  * Deletes an object from the private S3 bucket using DeleteObjectCommand.
  */
 const deleteObjectFromS3 = async (key) => {
@@ -156,7 +202,9 @@ module.exports = {
   logS3StartupStatus,
   buildChatObjectKey,
   buildAvatarObjectKey,
+  buildGroupAvatarObjectKey,
   uploadBufferToS3,
   getPresignedGetUrl,
+  copyObjectInS3,
   deleteObjectFromS3,
 };

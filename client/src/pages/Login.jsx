@@ -18,12 +18,19 @@ export const detectInAppBrowser = (userAgent) => {
   return /WhatsApp|Instagram|FBAN|FBAV|FB_IAB|FBIOS|FB4A|Telegram/i.test(ua);
 };
 
+const sanitizeJoinNextPath = (rawNext) => {
+  if (typeof rawNext !== 'string') return '';
+  const trimmed = rawNext.trim();
+  return /^\/join\/[A-Za-z0-9_-]{16,64}$/.test(trimmed) ? trimmed : '';
+};
+
 const Login = () => {
   const { user, loading } = useAuth();
   const { toast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
   const errorParam = searchParams.get('error');
   const reasonParam = searchParams.get('reason');
+  const safeNextPath = sanitizeJoinNextPath(searchParams.get('next'));
 
   const isInAppBrowser = useMemo(
     () =>
@@ -152,10 +159,10 @@ const Login = () => {
   const handleTryAgain = useCallback(() => {
     setCopiedLink(false);
     if (errorParam || reasonParam) {
-      setSearchParams({}, { replace: true });
+      setSearchParams(safeNextPath ? { next: safeNextPath } : {}, { replace: true });
     }
     setRetrySeed((prev) => prev + 1);
-  }, [errorParam, reasonParam, setSearchParams]);
+  }, [errorParam, reasonParam, safeNextPath, setSearchParams]);
 
   useEffect(() => {
     if (!activeErrorMessage) return;
@@ -179,15 +186,17 @@ const Login = () => {
     }
   }, [toast]);
 
-  // If the user already has a valid session cookie, redirect straight to /chat
+  // If the user already has a valid session cookie, redirect straight to invite or /chat
   if (!loading && user) {
-    return <Navigate to="/chat" replace />;
+    return <Navigate to={safeNextPath || '/chat'} replace />;
   }
 
   const handleGoogleLogin = () => {
     if (isInAppBrowser || wakeStatus !== 'ready') return;
     // Relative same-origin path goes through Vercel rewrites in production (or Vite proxy in dev)
-    window.location.href = '/auth/google';
+    window.location.href = safeNextPath
+      ? `/auth/google?next=${encodeURIComponent(safeNextPath)}`
+      : '/auth/google';
   };
 
   return (
