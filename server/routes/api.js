@@ -7,6 +7,7 @@ const User = require('../models/User');
 const Message = require('../models/Message');
 const Connection = require('../models/Connection');
 const Block = require('../models/Block');
+const Call = require('../models/Call');
 const { protect } = require('../middleware/authMiddleware');
 const {
   getBlockBetween,
@@ -35,8 +36,12 @@ const {
   canViewerMessageOrRequest,
   formatUserForViewer,
   buildViewedProfile,
+  getAcceptedContactIdSet,
 } = require('../utils/privacy');
 const { syncUserPresence, isUserOnline } = require('../socket/socketHandler');
+const { endCallsBetweenUsers } = require('../socket/callManager');
+const { getIceServersForUser } = require('../config/callConfig');
+const { getVapidConfig, isWebPushConfigured } = require('../utils/webPush');
 const groupRoutes = require('./groups');
 const settingsRoutes = require('./settings');
 const { AppError, ERROR_CODES, defaultCodeForStatus } = require('../utils/AppError');
@@ -979,6 +984,7 @@ router.post(
 
     const io = req.app.get('io');
     if (io) {
+      await endCallsBetweenUsers(io, myId, targetId, 'blocked');
       const payload = { byUserId: myId, blockedUserId: targetId };
       io.to(targetId).emit('user:blocked', payload);
       io.to(myId).emit('user:blocked', payload);
@@ -1256,6 +1262,234 @@ router.post(
       type: category,
       ...fileMetadata,
       file: fileMetadata,
+    });
+  })
+);
+
+// @route   GET /api/call/ice-servers
+// @desc    Returns STUN + dynamic/ephemeral TURN server credentials for WebRTC calls
+router.get(
+  '/call/ice-servers',
+  asyncHandler(async (req, res) => {
+    const iceConfig = getIceServersForUser(req.user._id.toString());
+    res.set('Cache-Control', 'no-store');
+    res.status(200).json({
+      success: true,
+      ...iceConfig,
+    });
+  })
+);
+
+// @route   GET /api/calls
+// @desc    Returns paginated 1-to-1 voice & video call history (incoming, outgoing, missed)
+router.get(
+  '/calls',
+  asyncHandler(async (req, res) => {
+    const myId = req.user._id;
+    const myIdStr = myId.toString();
+    const filter = String(req.query.filter || 'all').toLowerCase();
+    const page = Math.max(Number.parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 50, 1), 100);
+    const skip = (page - 1) * limit;
+
+    let query = { participants: myId };
+    if (filter === 'incoming') {
+      query = { callee: myId };
+    } else if (filter === 'outgoing') {
+      query = { caller: myId };
+    } else if (filter === 'missed') {
+      query = { callee: myId, status: { $in: ['missed', 'busy'] } };
+    }
+
+    const [rawCalls, total, blockedIds, contactSet] = await Promise.all([
+      Call.find(query)
+        .sort({ startedAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .populate('caller', '-__v')
+        .populate('callee', '-__v')
+        .lean(),
+      Call.countDocuments(query),
+      getBlockedUserIdsFor(myIdStr),
+      getAcceptedContactIdSet(myIdStr),
+    ]);
+
+    const blockedSet = new Set(blockedIds);
+    const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+
+    const hydratedTargets = [];
+    const calls = rawCalls
+      .filter((callDoc) => {
+        const callerIdStr = callDoc.caller?._id?.toString() || callDoc.caller?.toString() || '';
+        const calleeIdStr = callDoc.callee?._id?.toString() || callDoc.callee?.toString() || '';
+        const partnerIdStr = callerIdStr === myIdStr ? calleeIdStr : callerIdStr;
+        // Respect block rules completely in Calls history
+        return !partnerIdStr || !blockedSet.has(partnerIdStr);
+      })
+      .map((callDoc) => {
+        const callerIdStr = callDoc.caller?._id?.toString() || callDoc.caller?.toString() || '';
+        const calleeIdStr = callDoc.callee?._id?.toString() || callDoc.callee?.toString() || '';
+        const isOutgoing = callerIdStr === myIdStr;
+        const partnerDoc = isOutgoing ? callDoc.callee : callDoc.caller;
+        const partnerIdStr = partnerDoc?._id?.toString() || (isOutgoing ? calleeIdStr : callerIdStr);
+
+        const isPartnerContact = partnerIdStr ? contactSet.has(partnerIdStr) : false;
+
+        const partner =
+          partnerDoc && typeof partnerDoc === 'object' && partnerDoc._id
+            ? formatUserForViewer(partnerDoc, {
+                isContact: isPartnerContact,
+                isBlocked: false,
+                viewerPrivacy,
+              })
+            : { _id: partnerIdStr, name: 'Deleted User' };
+
+        if (partner) {
+          hydratedTargets.push(partner);
+        }
+
+        // Normalize legacy status strings seamlessly
+        const rawStatus = callDoc.status;
+        const normalizedStatus =
+          rawStatus === 'completed'
+            ? 'answered'
+            : rawStatus === 'rejected'
+            ? 'declined'
+            : rawStatus;
+
+        return {
+          _id: callDoc._id.toString(),
+          callId: callDoc._id.toString(),
+          direction: isOutgoing ? 'outgoing' : 'incoming',
+          type: callDoc.type,
+          status: normalizedStatus,
+          endReason: callDoc.endReason || '',
+          startedAt: callDoc.startedAt,
+          answeredAt: callDoc.answeredAt || null,
+          endedAt: callDoc.endedAt || null,
+          duration: callDoc.duration || 0,
+          canCallBack: Boolean(
+            partnerIdStr &&
+              partnerDoc &&
+              typeof partnerDoc === 'object' &&
+              partnerDoc._id &&
+              isPartnerContact
+          ),
+          partner,
+        };
+      });
+
+    await hydrateAvatarUrls(hydratedTargets);
+
+    res.status(200).json({
+      success: true,
+      calls,
+      pagination: {
+        page,
+        limit,
+        total,
+        hasMore: skip + calls.length < total,
+      },
+    });
+  })
+);
+
+// @route   GET /api/push/vapid-public-key
+// @desc    Returns the public VAPID key so the browser Service Worker can subscribe for push alerts
+router.get(
+  '/push/vapid-public-key',
+  asyncHandler(async (req, res) => {
+    const config = getVapidConfig();
+    const enabled = isWebPushConfigured();
+    res.status(200).json({
+      success: true,
+      enabled,
+      publicKey: enabled ? config.publicKey : null,
+    });
+  })
+);
+
+// @route   POST /api/push/subscribe
+// @desc    Stores a browser PushSubscription for background incoming call alerts
+router.post(
+  '/push/subscribe',
+  asyncHandler(async (req, res) => {
+    const subscription = req.body?.subscription || req.body;
+    const endpoint =
+      typeof subscription?.endpoint === 'string' ? subscription.endpoint.trim() : '';
+    const p256dh =
+      typeof subscription?.keys?.p256dh === 'string'
+        ? subscription.keys.p256dh.trim()
+        : '';
+    const authKey =
+      typeof subscription?.keys?.auth === 'string'
+        ? subscription.keys.auth.trim()
+        : '';
+
+    if (
+      !endpoint.startsWith('https://') ||
+      endpoint.length > 2048 ||
+      !p256dh ||
+      p256dh.length > 512 ||
+      !authKey ||
+      authKey.length > 512
+    ) {
+      throw createHttpError(
+        400,
+        'Invalid push notification subscription.',
+        ERROR_CODES.VALIDATION_ERROR
+      );
+    }
+
+    const userAgent = String(req.get('user-agent') || '').slice(0, 200);
+
+    await User.updateOne(
+      { _id: req.user._id },
+      { $pull: { pushSubscriptions: { endpoint } } }
+    );
+
+    await User.updateOne(
+      { _id: req.user._id },
+      {
+        $push: {
+          pushSubscriptions: {
+            $each: [
+              {
+                endpoint,
+                keys: { p256dh, auth: authKey },
+                userAgent,
+                createdAt: new Date(),
+              },
+            ],
+            $slice: -10,
+          },
+        },
+      }
+    );
+
+    res.status(201).json({
+      success: true,
+      message: 'Background call alerts enabled on this device.',
+    });
+  })
+);
+
+// @route   DELETE /api/push/unsubscribe
+// @desc    Removes a stored Web Push subscription for the current browser
+router.delete(
+  '/push/unsubscribe',
+  asyncHandler(async (req, res) => {
+    const endpoint =
+      typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : '';
+    if (endpoint) {
+      await User.updateOne(
+        { _id: req.user._id },
+        { $pull: { pushSubscriptions: { endpoint } } }
+      );
+    }
+    res.status(200).json({
+      success: true,
+      message: 'Push alerts removed for this device.',
     });
   })
 );

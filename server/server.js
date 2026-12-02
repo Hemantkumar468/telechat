@@ -27,6 +27,8 @@ const { Server } = require('socket.io');
 
 const connectDB = require('./config/db');
 const { logS3StartupStatus } = require('./config/s3');
+const { logCallStartupStatus } = require('./config/callConfig');
+const { logPushStartupStatus } = require('./utils/webPush');
 const passport = require('./config/passport');
 const authRoutes = require('./routes/auth');
 const apiRoutes = require('./routes/api');
@@ -153,6 +155,8 @@ const PORT = process.env.PORT || 5000;
 
 const startServer = async () => {
   logS3StartupStatus();
+  logCallStartupStatus();
+  logPushStartupStatus();
 
   try {
     await connectDB();

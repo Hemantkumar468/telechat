@@ -3,6 +3,7 @@ import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
 import Avatar from './Avatar';
 import Logo from './Logo';
+import CallsHistory from './CallsHistory';
 import { FRIENDLY_MESSAGES } from '../utils/errorMessages';
 import { SETTINGS_COPY } from '../utils/settingsCopy';
 
@@ -134,7 +135,7 @@ const Sidebar = ({
         </div>
       </div>
 
-      {/* Navigation Tabs: Chats | Search | Requests */}
+      {/* Navigation Tabs: Chats | Calls | Search | Requests */}
       <nav className="sidebar-tabs" aria-label="Sidebar sections">
         <button
           type="button"
@@ -142,6 +143,14 @@ const Sidebar = ({
           onClick={() => onTabChange('chats')}
         >
           Chats
+        </button>
+
+        <button
+          type="button"
+          className={`sidebar-tab ${activeTab === 'calls' ? 'active' : ''}`}
+          onClick={() => onTabChange('calls')}
+        >
+          Calls
         </button>
 
         <button
@@ -374,6 +383,9 @@ const Sidebar = ({
           )}
         </div>
       )}
+
+      {/* Tab 4: Call History (Incoming / Outgoing / Missed / Duration) */}
+      {activeTab === 'calls' && <CallsHistory onOpenChat={onMessageUser} />}
     </aside>
   );
 };

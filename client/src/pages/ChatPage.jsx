@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
 import { useToast } from '../context/ToastContext';
@@ -16,11 +17,14 @@ const ChatPage = () => {
   const { user, updateUser } = useAuth();
   const { socket } = useSocket();
   const { showToast } = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsButtonRef = useRef(null);
 
-  const [activeTab, setActiveTab] = useState('chats');
+  const [activeTab, setActiveTab] = useState(() =>
+    searchParams.get('tab') === 'calls' ? 'calls' : 'chats'
+  );
 
   // Accepted contacts shown in the "Chats" sidebar tab
   const [contacts, setContacts] = useState([]);
@@ -174,6 +178,27 @@ const ChatPage = () => {
     fetchRequests();
   }, [fetchContacts, fetchRequests]);
 
+  // Handle deep links from Service Worker Web Push notifications (?tab=calls&callFrom=<id>)
+  useEffect(() => {
+    const requestedTab = searchParams.get('tab');
+    const callFromId = searchParams.get('callFrom');
+    if (!requestedTab && !callFromId) return;
+
+    if (requestedTab === 'calls') {
+      setActiveTab('calls');
+    }
+
+    if (callFromId && contacts.length > 0) {
+      const target = contacts.find((c) => c._id === callFromId);
+      if (target) {
+        setSelectedUser(target);
+      }
+      setSearchParams({}, { replace: true });
+    } else if (requestedTab && !callFromId) {
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, contacts, setSearchParams]);
+
   // Debounced search fetch whenever on the Search tab
   useEffect(() => {
     if (activeTab !== 'search') return undefined;
@@ -264,6 +289,10 @@ const ChatPage = () => {
 
     const handleIncomingMessage = (msg) => {
       if (msg.sender === myId) return;
+      // Only count missed-call system logs or real messages as unread alerts
+      if (msg.type === 'system' && msg.callMeta && msg.callMeta.status !== 'missed') {
+        return;
+      }
 
       setSuppressUnreadTitle(false);
 

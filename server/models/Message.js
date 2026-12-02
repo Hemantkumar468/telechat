@@ -11,6 +11,19 @@ const fileMetadataSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const callMetaSchema = new mongoose.Schema(
+  {
+    callId: { type: mongoose.Schema.Types.ObjectId, ref: 'Call' },
+    callerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    calleeId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    callType: { type: String, enum: ['audio', 'video'], default: 'audio' },
+    status: { type: String, default: '' },
+    duration: { type: Number, default: 0 },
+    startedAt: { type: Date, default: null },
+  },
+  { _id: false }
+);
+
 const messageSchema = new mongoose.Schema({
   sender: {
     type: mongoose.Schema.Types.ObjectId,
@@ -65,6 +78,10 @@ const messageSchema = new mongoose.Schema({
   },
   file: {
     type: fileMetadataSchema,
+    default: undefined,
+  },
+  callMeta: {
+    type: callMetaSchema,
     default: undefined,
   },
   duration: {

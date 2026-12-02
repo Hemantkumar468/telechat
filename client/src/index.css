@@ -3598,3 +3598,615 @@ body {
   font-size: 0.76rem;
   color: var(--text-secondary);
 }
+
+/* ==========================================================================
+   Voice & Video Calling + Calls History Tab (Mobile-First, WhatsApp-Style)
+   ========================================================================== */
+
+.chat-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  flex-shrink: 0;
+}
+
+.chat-header-actions .icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Calls history panel inside Sidebar */
+.calls-tab-wrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.calls-push-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin: 0.65rem 0.75rem 0.25rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: 12px;
+  background: rgba(42, 171, 238, 0.12);
+  border: 1px solid rgba(42, 171, 238, 0.35);
+}
+
+.calls-push-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  line-height: 1.3;
+}
+
+.calls-push-copy strong {
+  color: var(--text-primary);
+  font-size: 0.84rem;
+}
+
+.calls-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.65rem 0.75rem 0.45rem;
+  border-bottom: 1px solid var(--border-color);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.calls-filter-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.calls-filter-chip {
+  min-height: 36px;
+  padding: 0.35rem 0.8rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.calls-filter-chip.active {
+  background: #2aabee;
+  border-color: #2aabee;
+  color: #ffffff;
+}
+
+.call-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.65rem 0.55rem 0.85rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  transition: background 0.15s;
+}
+
+.call-history-row:hover {
+  background: var(--bg-hover);
+}
+
+.call-history-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.call-history-main:disabled {
+  cursor: default;
+}
+
+.call-history-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.call-history-name {
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.call-history-name.missed {
+  color: #f87171;
+}
+
+.call-history-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.32rem;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  margin-top: 0.1rem;
+}
+
+.call-dir-icon {
+  font-weight: 700;
+  font-size: 0.9rem;
+}
+
+.call-dir-icon.incoming {
+  color: #4dcd5e;
+}
+
+.call-dir-icon.outgoing {
+  color: #2aabee;
+}
+
+.call-dir-icon.missed {
+  color: #f87171;
+}
+
+.call-history-time {
+  font-size: 0.73rem;
+  color: var(--text-secondary);
+  opacity: 0.85;
+  margin-top: 0.08rem;
+}
+
+.call-history-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.call-history-actions .icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* Full-screen WhatsApp-like Call Overlay */
+.call-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: calc(1.25rem + env(safe-area-inset-top, 0px)) 1rem
+    calc(1.5rem + env(safe-area-inset-bottom, 0px));
+  background: radial-gradient(circle at 50% 18%, #1d354d 0%, #0e1621 58%, #070c12 100%);
+  color: #ffffff;
+  overflow: hidden;
+  user-select: none;
+}
+
+.call-remote-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: #070c12;
+  z-index: 1;
+  transition: opacity 0.2s ease;
+}
+
+.call-remote-video.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.call-remote-video.visible {
+  opacity: 1;
+}
+
+.call-stage-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    rgba(6, 11, 16, 0.74) 0%,
+    rgba(6, 11, 16, 0.14) 28%,
+    rgba(6, 11, 16, 0.18) 68%,
+    rgba(6, 11, 16, 0.86) 100%
+  );
+}
+
+.call-top-bar {
+  position: relative;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.35rem;
+  text-align: center;
+  padding-top: 0.25rem;
+}
+
+.call-partner-heading {
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+}
+
+.call-status-text {
+  font-size: 0.94rem;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.86);
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
+}
+
+.call-reconnecting-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.3rem 0.85rem;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.24);
+  border: 1px solid rgba(251, 191, 36, 0.65);
+  color: #fde68a;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.call-reconnecting-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #fbbf24;
+  animation: call-dot-blink 1s ease-in-out infinite;
+}
+
+@keyframes call-dot-blink {
+  0%, 100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.call-center-stage {
+  position: relative;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem;
+  margin: auto 0;
+}
+
+.call-avatar-halo {
+  position: relative;
+  border-radius: 50%;
+  padding: 8px;
+  background: rgba(42, 171, 238, 0.16);
+  box-shadow: 0 0 0 1px rgba(42, 171, 238, 0.32), 0 18px 42px rgba(0, 0, 0, 0.5);
+}
+
+.call-avatar-halo.pulsing {
+  animation: call-pulse 1.8s ease-out infinite;
+}
+
+@keyframes call-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(42, 171, 238, 0.52), 0 18px 42px rgba(0, 0, 0, 0.5);
+  }
+  70% {
+    box-shadow: 0 0 0 28px rgba(42, 171, 238, 0), 0 18px 42px rgba(0, 0, 0, 0.5);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(42, 171, 238, 0), 0 18px 42px rgba(0, 0, 0, 0.5);
+  }
+}
+
+.call-remote-badge {
+  padding: 0.35rem 0.85rem;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 0.82rem;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+/* Draggable local self-view PiP */
+.call-self-pip {
+  position: fixed;
+  right: 14px;
+  bottom: calc(116px + env(safe-area-inset-bottom, 0px));
+  width: 108px;
+  height: 152px;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 2px solid rgba(255, 255, 255, 0.3);
+  background: #111c27;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+  z-index: 12;
+  touch-action: none;
+  cursor: grab;
+}
+
+.call-self-pip:active {
+  cursor: grabbing;
+}
+
+.call-local-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.call-local-video.mirrored {
+  transform: scaleX(-1);
+}
+
+.call-local-video.camera-off {
+  opacity: 0;
+}
+
+.call-pip-off-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #17212b;
+  color: var(--text-secondary);
+  font-size: 0.74rem;
+  font-weight: 600;
+  text-align: center;
+  padding: 0.4rem;
+}
+
+/* Bottom Action Controls Dock */
+.call-controls-dock,
+.call-incoming-actions {
+  position: relative;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.9rem;
+  flex-wrap: wrap;
+  padding: 0.85rem 1.15rem;
+  border-radius: 28px;
+  background: rgba(16, 25, 34, 0.78);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+}
+
+.call-incoming-actions {
+  gap: 3rem;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: none;
+  box-shadow: none;
+  padding-bottom: 1rem;
+}
+
+.call-control-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.call-circle-btn {
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.15s, transform 0.12s, color 0.15s;
+}
+
+.call-circle-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.call-circle-btn:active {
+  transform: scale(0.95);
+}
+
+.call-circle-btn.active {
+  background: #ffffff;
+  color: #0e1621;
+  border-color: #ffffff;
+}
+
+.call-circle-btn.call-btn-danger {
+  background: #ef4444;
+  border-color: #ef4444;
+  color: #ffffff;
+}
+
+.call-circle-btn.call-btn-danger:hover {
+  background: #dc2626;
+}
+
+.call-circle-btn.call-btn-accept {
+  background: #22c55e;
+  border-color: #22c55e;
+  color: #ffffff;
+}
+
+.call-circle-btn.call-btn-accept:hover {
+  background: #16a34a;
+}
+
+.call-circle-btn.call-btn-lg {
+  width: 64px;
+  height: 64px;
+}
+
+.call-control-label {
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+@media (min-width: 768px) {
+  .call-self-pip {
+    width: 148px;
+    height: 204px;
+    right: 28px;
+    bottom: 128px;
+  }
+
+  .call-controls-dock {
+    gap: 1.25rem;
+    padding: 0.95rem 1.5rem;
+  }
+
+  .call-circle-btn {
+    width: 56px;
+    height: 56px;
+  }
+}
+
+/* Date-grouped Calls tab headings & WhatsApp-style Call History Cards inside Chat */
+.calls-date-group-header {
+  padding: 0.45rem 0.9rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent-bright);
+  background: rgba(14, 22, 33, 0.55);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.call-status-missed {
+  color: #f87171;
+  font-weight: 600;
+}
+
+.call-chat-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  align-self: center;
+  width: 100%;
+  max-width: 380px;
+  margin: 0.45rem auto;
+  padding: 0.65rem 0.85rem;
+  border-radius: 14px;
+  background: rgba(23, 33, 43, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+}
+
+.call-chat-card.is-missed {
+  border-color: rgba(248, 113, 113, 0.32);
+  background: rgba(127, 29, 29, 0.16);
+}
+
+.call-chat-card-left {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-width: 0;
+  flex: 1;
+}
+
+.call-chat-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: rgba(42, 171, 238, 0.14);
+  color: #2aabee;
+}
+
+.call-chat-icon.incoming {
+  background: rgba(77, 205, 94, 0.14);
+  color: #4dcd5e;
+}
+
+.call-chat-icon.missed {
+  background: rgba(248, 113, 113, 0.16);
+  color: #f87171;
+}
+
+.call-chat-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.call-chat-title {
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.call-chat-title.missed {
+  color: #f87171;
+}
+
+.call-chat-time {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.call-chat-back-btn {
+  min-height: 36px;
+  padding: 0.35rem 0.75rem;
+  border-radius: 999px;
+  border: 1px solid rgba(42, 171, 238, 0.45);
+  background: rgba(42, 171, 238, 0.14);
+  color: #64b5f6;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s, color 0.15s;
+}
+
+.call-chat-back-btn:hover:not(:disabled) {
+  background: #2aabee;
+  color: #ffffff;
+  border-color: #2aabee;
+}
+
+.call-chat-back-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

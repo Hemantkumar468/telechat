@@ -21,6 +21,7 @@ import ChatHeader from './ChatHeader';
 import AudioMessagePlayer from './AudioMessagePlayer';
 import { UserProfileSheet, GroupMembersSheet } from './UserProfileSheet';
 import { useToast } from '../context/ToastContext';
+import { useCall } from '../context/CallContext';
 import { FRIENDLY_MESSAGES, getFriendlyErrorMessage } from '../utils/errorMessages';
 
 const MESSAGES_PER_PAGE = 30;
@@ -31,6 +32,21 @@ const formatMessageTime = (isoDate) => {
     hour: '2-digit',
     minute: '2-digit',
   });
+};
+
+const formatCallCardTime = (isoDate) => {
+  if (!isoDate) return '';
+  return new Date(isoDate).toLocaleTimeString([], {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+};
+
+const formatCallCardDuration = (seconds) => {
+  const total = Math.max(0, Number(seconds) || 0);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
 };
 
 const formatDateDivider = (isoDate) => {
@@ -62,6 +78,7 @@ const ChatWindow = ({
   const { user } = useAuth();
   const { socket, isConnected, onlineUserIds } = useSocket();
   const { toast } = useToast();
+  const { startCall, callState } = useCall();
 
   const isGroup = Boolean(selectedGroup?._id);
   const activeChatId = isGroup ? selectedGroup._id : selectedUser?._id;
@@ -1293,7 +1310,84 @@ const ChatWindow = ({
                 )}
 
                 {msg.type === 'system' ? (
-                  <div className="date-divider">{msg.text}</div>
+                  msg.callMeta ? (
+                    (() => {
+                      const meta = msg.callMeta;
+                      const isVideo = meta.callType === 'video';
+                      const isOutgoing = String(meta.callerId || senderId) === user._id;
+                      const status = meta.status;
+                      const isMissed = status === 'missed' || status === 'busy';
+                      const isAnswered = status === 'answered' || status === 'completed';
+
+                      let titleText = msg.text;
+                      if (isMissed) {
+                        titleText = `Missed ${isVideo ? 'video' : 'voice'} call`;
+                      } else if (isAnswered) {
+                        titleText = `${isVideo ? 'Video' : 'Voice'} call, ${formatCallCardDuration(
+                          meta.duration
+                        )}`;
+                      } else if (status === 'declined' || status === 'rejected') {
+                        titleText = `Declined ${isVideo ? 'video' : 'voice'} call`;
+                      } else if (status === 'cancelled') {
+                        titleText = `Cancelled ${isVideo ? 'video' : 'voice'} call`;
+                      }
+
+                      return (
+                        <div className={`call-chat-card ${isMissed ? 'is-missed' : ''}`}>
+                          <div className="call-chat-card-left">
+                            <span
+                              className={`call-chat-icon ${
+                                isMissed ? 'missed' : isOutgoing ? 'outgoing' : 'incoming'
+                              }`}
+                              aria-hidden="true"
+                            >
+                              {isVideo ? (
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                  <polygon points="23 7 16 12 23 17 23 7" />
+                                  <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+                                </svg>
+                              ) : (
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                  <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
+                                </svg>
+                              )}
+                            </span>
+
+                            <div className="call-chat-info">
+                              <div className={`call-chat-title ${isMissed ? 'missed' : ''}`}>
+                                <span
+                                  className={`call-dir-icon ${
+                                    isMissed ? 'missed' : isOutgoing ? 'outgoing' : 'incoming'
+                                  }`}
+                                  aria-label={isOutgoing ? 'Outgoing call' : 'Incoming call'}
+                                >
+                                  {isOutgoing ? '↗' : '↙'}
+                                </span>{' '}
+                                {titleText}
+                              </div>
+                              <div className="call-chat-time">
+                                {isOutgoing ? 'Outgoing' : 'Incoming'} ·{' '}
+                                {formatCallCardTime(msg.createdAt)}
+                              </div>
+                            </div>
+                          </div>
+
+                          {!isGroup && chatAllowed && (
+                            <button
+                              type="button"
+                              className="call-chat-back-btn"
+                              disabled={!isConnected || callState !== 'idle'}
+                              onClick={() => startCall(selectedUser, isVideo ? 'video' : 'audio')}
+                            >
+                              Call back
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()
+                  ) : (
+                    <div className="date-divider">{msg.text}</div>
+                  )
                 ) : (
                   <div className={`message-row ${isMine ? 'mine' : 'theirs'}`}>
                     <div className="message-bubble">
