@@ -1,5 +1,6 @@
 import React from 'react';
 import Avatar from './Avatar';
+import { getUserDisplayName } from '../utils/userDisplay';
 import { useCall } from '../context/CallContext';
 import { useSocket } from '../context/SocketContext';
 
@@ -80,15 +81,15 @@ const ChatHeader = ({
         onClick={onOpenProfile}
         aria-label={
           isGroup
-            ? `View ${activeTarget.name} group members`
-            : `View ${activeTarget.name}'s profile`
+            ? `View ${getUserDisplayName(activeTarget, 'group')} group members`
+            : `View ${getUserDisplayName(activeTarget)}'s profile`
         }
       >
         <Avatar user={activeTarget} size={42} isOnline={isOnline} />
 
         <div className="chat-header-info">
-          <div className="chat-header-name" title={activeTarget.name}>
-            {activeTarget.name}
+          <div className="chat-header-name" title={getUserDisplayName(activeTarget)}>
+            {getUserDisplayName(activeTarget)}
           </div>
           <div className={`chat-header-status ${statusClass}`}>{statusText}</div>
         </div>

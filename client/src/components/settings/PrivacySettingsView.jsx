@@ -3,6 +3,7 @@ import { apiFetch } from '../../utils/api';
 import { getFriendlyErrorMessage } from '../../utils/errorMessages';
 import { SETTINGS_COPY } from '../../utils/settingsCopy';
 import Avatar from '../Avatar';
+import StatusContactPicker from '../StatusContactPicker';
 
 const DEFAULT_PRIVACY = {
   profilePhoto: 'everyone',
@@ -11,6 +12,9 @@ const DEFAULT_PRIVACY = {
   lastSeen: 'everyone',
   onlineStatus: 'everyone',
   whoCanMessageMe: 'everyone',
+  statusPrivacy: 'contacts',
+  statusSelectedUsers: [],
+  statusExceptUsers: [],
 };
 
 const canSee = (rule, audience) => {
@@ -19,7 +23,7 @@ const canSee = (rule, audience) => {
   return false;
 };
 
-const PrivacySettingsView = ({ user, onUserUpdated, onToast }) => {
+const PrivacySettingsView = ({ user, contacts: propContacts, onUserUpdated, onToast }) => {
   const [privacy, setPrivacy] = useState(() => ({
     ...DEFAULT_PRIVACY,
     ...(user?.settings?.privacy || {}),
@@ -27,6 +31,20 @@ const PrivacySettingsView = ({ user, onUserUpdated, onToast }) => {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [savingKey, setSavingKey] = useState('');
+  const [localContacts, setLocalContacts] = useState(() => propContacts || []);
+  const [draftSelectedUsers, setDraftSelectedUsers] = useState(
+    () => user?.settings?.privacy?.statusSelectedUsers || []
+  );
+  const [draftExceptUsers, setDraftExceptUsers] = useState(
+    () => user?.settings?.privacy?.statusExceptUsers || []
+  );
+  const [savingStatusPrivacy, setSavingStatusPrivacy] = useState(false);
+
+  useEffect(() => {
+    if (Array.isArray(propContacts) && propContacts.length > 0) {
+      setLocalContacts(propContacts);
+    }
+  }, [propContacts]);
 
   const loadPrivacy = useCallback(async () => {
     setLoading(true);
@@ -34,7 +52,16 @@ const PrivacySettingsView = ({ user, onUserUpdated, onToast }) => {
     try {
       const data = await apiFetch('/api/settings/privacy');
       if (data?.privacy) {
-        setPrivacy({ ...DEFAULT_PRIVACY, ...data.privacy });
+        const merged = { ...DEFAULT_PRIVACY, ...data.privacy };
+        setPrivacy(merged);
+        setDraftSelectedUsers(merged.statusSelectedUsers || []);
+        setDraftExceptUsers(merged.statusExceptUsers || []);
+      }
+      if (!Array.isArray(propContacts) || propContacts.length === 0) {
+        const contactsRes = await apiFetch('/api/contacts').catch(() => null);
+        if (contactsRes?.contacts) {
+          setLocalContacts(contactsRes.contacts);
+        }
       }
     } catch (error) {
       const msg = getFriendlyErrorMessage(
@@ -46,7 +73,7 @@ const PrivacySettingsView = ({ user, onUserUpdated, onToast }) => {
     } finally {
       setLoading(false);
     }
-  }, [onToast]);
+  }, [onToast, propContacts]);
 
   useEffect(() => {
     loadPrivacy();
@@ -55,8 +82,110 @@ const PrivacySettingsView = ({ user, onUserUpdated, onToast }) => {
   useEffect(() => {
     if (user?.settings?.privacy) {
       setPrivacy((prev) => ({ ...prev, ...user.settings.privacy }));
+      if (Array.isArray(user.settings.privacy.statusSelectedUsers)) {
+        setDraftSelectedUsers(user.settings.privacy.statusSelectedUsers);
+      }
+      if (Array.isArray(user.settings.privacy.statusExceptUsers)) {
+        setDraftExceptUsers(user.settings.privacy.statusExceptUsers);
+      }
     }
   }, [user?.settings?.privacy]);
+
+  const handleStatusPrivacyModeClick = async (mode) => {
+    if (savingStatusPrivacy) return;
+    setPrivacy((prev) => ({ ...prev, statusPrivacy: mode }));
+
+    // When picking My contacts immediately save; for list modes with existing valid list, save or wait for list save
+    if (mode === 'contacts') {
+      setSavingStatusPrivacy(true);
+      try {
+        const data = await apiFetch('/api/settings/privacy', {
+          method: 'PATCH',
+          body: { statusPrivacy: 'contacts' },
+        });
+        if (data?.privacy) {
+          setPrivacy({ ...DEFAULT_PRIVACY, ...data.privacy });
+        }
+        if (data?.user && typeof onUserUpdated === 'function') {
+          onUserUpdated(data.user);
+        }
+        onToast(SETTINGS_COPY.privacy.statusPrivacy.savedToast, { type: 'success' });
+      } catch (error) {
+        onToast(
+          getFriendlyErrorMessage(error, SETTINGS_COPY.privacy.saveFailed),
+          { type: 'error' }
+        );
+      } finally {
+        setSavingStatusPrivacy(false);
+      }
+    } else if (
+      (mode === 'selected' && draftSelectedUsers.length > 0) ||
+      mode === 'exceptWho'
+    ) {
+      setSavingStatusPrivacy(true);
+      try {
+        const payload =
+          mode === 'selected'
+            ? { statusPrivacy: 'selected', statusSelectedUsers: draftSelectedUsers }
+            : { statusPrivacy: 'exceptWho', statusExceptUsers: draftExceptUsers };
+        const data = await apiFetch('/api/settings/privacy', {
+          method: 'PATCH',
+          body: payload,
+        });
+        if (data?.privacy) {
+          setPrivacy({ ...DEFAULT_PRIVACY, ...data.privacy });
+        }
+        if (data?.user && typeof onUserUpdated === 'function') {
+          onUserUpdated(data.user);
+        }
+        onToast(SETTINGS_COPY.privacy.statusPrivacy.savedToast, { type: 'success' });
+      } catch (error) {
+        onToast(
+          getFriendlyErrorMessage(error, SETTINGS_COPY.privacy.saveFailed),
+          { type: 'error' }
+        );
+      } finally {
+        setSavingStatusPrivacy(false);
+      }
+    }
+  };
+
+  const handleSaveStatusAudienceList = async () => {
+    const mode = privacy.statusPrivacy || 'contacts';
+    if (mode === 'selected' && draftSelectedUsers.length === 0) {
+      onToast(SETTINGS_COPY.privacy.statusPrivacy.selectedEmptyError, { type: 'error' });
+      return;
+    }
+
+    setSavingStatusPrivacy(true);
+    try {
+      const payload =
+        mode === 'selected'
+          ? { statusPrivacy: 'selected', statusSelectedUsers: draftSelectedUsers }
+          : { statusPrivacy: 'exceptWho', statusExceptUsers: draftExceptUsers };
+      const data = await apiFetch('/api/settings/privacy', {
+        method: 'PATCH',
+        body: payload,
+      });
+      if (data?.privacy) {
+        const merged = { ...DEFAULT_PRIVACY, ...data.privacy };
+        setPrivacy(merged);
+        setDraftSelectedUsers(merged.statusSelectedUsers || []);
+        setDraftExceptUsers(merged.statusExceptUsers || []);
+      }
+      if (data?.user && typeof onUserUpdated === 'function') {
+        onUserUpdated(data.user);
+      }
+      onToast(SETTINGS_COPY.privacy.statusPrivacy.savedToast, { type: 'success' });
+    } catch (error) {
+      onToast(
+        getFriendlyErrorMessage(error, SETTINGS_COPY.privacy.saveFailed),
+        { type: 'error' }
+      );
+    } finally {
+      setSavingStatusPrivacy(false);
+    }
+  };
 
   const handleOptionChange = async (key, nextValue) => {
     if (savingKey || privacy[key] === nextValue) return;
@@ -198,6 +327,77 @@ const PrivacySettingsView = ({ user, onUserUpdated, onToast }) => {
             </div>
           );
         })}
+
+        {/* Status Privacy Card */}
+        <div className="privacy-row-card">
+          <div className="privacy-row-header">
+            <span className="privacy-row-label">
+              {SETTINGS_COPY.privacy.statusPrivacy.label}
+            </span>
+          </div>
+          <p className="privacy-row-desc">
+            {SETTINGS_COPY.privacy.statusPrivacy.description}
+          </p>
+          <div
+            className="privacy-segmented"
+            role="group"
+            aria-label={SETTINGS_COPY.privacy.statusPrivacy.label}
+          >
+            {SETTINGS_COPY.privacy.statusPrivacy.options.map((opt) => {
+              const isActive = (privacy.statusPrivacy || 'contacts') === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`privacy-seg-btn ${isActive ? 'active' : ''}`}
+                  aria-pressed={isActive}
+                  disabled={savingStatusPrivacy}
+                  onClick={() => handleStatusPrivacyModeClick(opt.value)}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {(privacy.statusPrivacy === 'selected' ||
+            privacy.statusPrivacy === 'exceptWho') && (
+            <div className="privacy-status-audience-box">
+              <StatusContactPicker
+                contacts={localContacts}
+                selectedIds={
+                  privacy.statusPrivacy === 'selected'
+                    ? draftSelectedUsers
+                    : draftExceptUsers
+                }
+                onChange={
+                  privacy.statusPrivacy === 'selected'
+                    ? setDraftSelectedUsers
+                    : setDraftExceptUsers
+                }
+                helperText={
+                  privacy.statusPrivacy === 'selected'
+                    ? `Only these accepted contacts (${draftSelectedUsers.length} selected) will see your future statuses.`
+                    : `All accepted contacts except ${draftExceptUsers.length} ${
+                        draftExceptUsers.length === 1 ? 'person' : 'people'
+                      } will see your future statuses.`
+                }
+              />
+              <div className="privacy-status-save-row">
+                <button
+                  type="button"
+                  className="btn-primary privacy-status-save-btn"
+                  disabled={savingStatusPrivacy}
+                  onClick={handleSaveStatusAudienceList}
+                >
+                  {savingStatusPrivacy
+                    ? SETTINGS_COPY.privacy.statusPrivacy.savingContactsBtn
+                    : SETTINGS_COPY.privacy.statusPrivacy.saveContactsBtn}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Live "Always hidden" preview card */}

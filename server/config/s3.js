@@ -79,6 +79,15 @@ const buildAvatarObjectKey = (userId, ext = '') =>
 const buildGroupAvatarObjectKey = (targetId, ext = '') =>
   `${S3_KEY_PREFIX}groups/${targetId.toString()}/${crypto.randomUUID()}${ext}`;
 
+const buildStatusObjectKey = (userId, ext = '') =>
+  `${S3_KEY_PREFIX}statuses/${userId.toString()}/${crypto.randomUUID()}${ext}`;
+
+const buildChannelPhotoObjectKey = (channelId, ext = '') =>
+  `${S3_KEY_PREFIX}channels/${channelId.toString()}/photo-${crypto.randomUUID()}${ext}`;
+
+const buildChannelPostObjectKey = (channelId, ext = '') =>
+  `${S3_KEY_PREFIX}channels/${channelId.toString()}/posts/${crypto.randomUUID()}${ext}`;
+
 /**
  * Uploads an in-memory Buffer to the private S3 bucket using PutObjectCommand.
  */
@@ -203,6 +212,9 @@ module.exports = {
   buildChatObjectKey,
   buildAvatarObjectKey,
   buildGroupAvatarObjectKey,
+  buildStatusObjectKey,
+  buildChannelPhotoObjectKey,
+  buildChannelPostObjectKey,
   uploadBufferToS3,
   getPresignedGetUrl,
   copyObjectInS3,

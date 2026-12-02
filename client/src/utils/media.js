@@ -4,6 +4,7 @@ import { FRIENDLY_MESSAGES, getFriendlyErrorMessage } from './errorMessages';
 const MB = 1024 * 1024;
 
 export const MAX_VOICE_SECONDS = 300; // 5 minutes
+export const MAX_STATUS_VIDEO_SECONDS = 30;
 
 export const CLIENT_MEDIA_RULES = {
   image: {
@@ -224,32 +225,15 @@ export const compressImageFile = (file, maxDimension = 1920, quality = 0.82) =>
   });
 
 /**
- * Uploads a file (media or voice audio) to POST /api/upload with XHR so real-time
- * upload progress and mid-flight cancellation are supported while sending httpOnly cookies.
+ * Shared XHR multipart FormData uploader with real-time progress and cancellation.
  */
-export const uploadMediaWithProgress = ({
-  file,
-  receiverId,
-  groupId,
-  duration,
-  onProgress,
-}) => {
+const sendXhrFormData = ({ url, formData, onProgress, timeoutMs = 120000 }) => {
   const xhr = new XMLHttpRequest();
 
   const promise = new Promise((resolve, reject) => {
-    const formData = new FormData();
-    formData.append('file', file);
-    if (typeof duration === 'number' && duration > 0) {
-      formData.append('duration', String(Math.round(duration)));
-    }
-
-    const queryParam = groupId
-      ? `groupId=${encodeURIComponent(groupId)}`
-      : `receiverId=${encodeURIComponent(receiverId)}`;
-
-    xhr.open('POST', `/api/upload?${queryParam}`);
+    xhr.open('POST', url);
     xhr.withCredentials = true;
-    xhr.timeout = 120000; // 2 minute upload timeout
+    xhr.timeout = timeoutMs;
 
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && typeof onProgress === 'function') {
@@ -262,7 +246,7 @@ export const uploadMediaWithProgress = ({
       let data = {};
       try {
         data = JSON.parse(xhr.responseText || '{}');
-      } catch (e) {
+      } catch {
         data = {};
       }
 
@@ -312,6 +296,83 @@ export const uploadMediaWithProgress = ({
     abort: () => xhr.abort(),
   };
 };
+
+/**
+ * Uploads a file (media or voice audio) to POST /api/upload with XHR so real-time
+ * upload progress and mid-flight cancellation are supported while sending httpOnly cookies.
+ */
+export const uploadMediaWithProgress = ({
+  file,
+  receiverId,
+  groupId,
+  duration,
+  onProgress,
+}) => {
+  const formData = new FormData();
+  formData.append('file', file);
+  if (typeof duration === 'number' && duration > 0) {
+    formData.append('duration', String(Math.round(duration)));
+  }
+
+  const queryParam = groupId
+    ? `groupId=${encodeURIComponent(groupId)}`
+    : `receiverId=${encodeURIComponent(receiverId)}`;
+
+  return sendXhrFormData({
+    url: `/api/upload?${queryParam}`,
+    formData,
+    onProgress,
+  });
+};
+
+/**
+ * Uploads a photo/video status to POST /api/status with upload progress & cancel support.
+ */
+export const uploadStatusWithProgress = ({ formData, onProgress }) =>
+  sendXhrFormData({
+    url: '/api/status',
+    formData,
+    onProgress,
+  });
+
+/**
+ * Uploads a photo/video/file channel post to POST /api/channels/:id/posts with progress & cancel.
+ */
+export const uploadChannelPostWithProgress = ({ channelId, formData, onProgress }) =>
+  sendXhrFormData({
+    url: `/api/channels/${encodeURIComponent(channelId)}/posts`,
+    formData,
+    onProgress,
+  });
+
+/**
+ * Inspects local video duration in seconds via an offscreen HTMLVideoElement.
+ */
+export const readVideoDurationSeconds = (file) =>
+  new Promise((resolve) => {
+    if (!file || typeof document === 'undefined') {
+      resolve(0);
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+
+    const cleanup = (seconds) => {
+      video.removeAttribute('src');
+      video.load();
+      URL.revokeObjectURL(url);
+      resolve(seconds);
+    };
+
+    video.onloadedmetadata = () => {
+      const raw = Number(video.duration);
+      cleanup(Number.isFinite(raw) && raw > 0 ? raw : 0);
+    };
+
+    video.onerror = () => cleanup(0);
+    video.src = url;
+  });
 
 /**
  * Requests a fresh 1-hour presigned GET URL for an existing message attachment.

@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 
 const PRIVACY_LEVELS = ['everyone', 'contacts', 'nobody'];
+const STATUS_PRIVACY_LEVELS = ['contacts', 'selected', 'exceptWho'];
 
 const userSchema = new mongoose.Schema({
   name: {
@@ -130,6 +131,23 @@ const userSchema = new mongoose.Schema({
         enum: ['everyone', 'contacts'],
         default: 'everyone',
       },
+      statusPrivacy: {
+        type: String,
+        enum: STATUS_PRIVACY_LEVELS,
+        default: 'contacts',
+      },
+      statusSelectedUsers: [
+        {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: 'User',
+        },
+      ],
+      statusExceptUsers: [
+        {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: 'User',
+        },
+      ],
     },
   },
   createdAt: {

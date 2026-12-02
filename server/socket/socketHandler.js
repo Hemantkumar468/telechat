@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const Message = require('../models/Message');
 const User = require('../models/User');
 const Group = require('../models/Group');
+const Follow = require('../models/Follow');
 const { verifyTokenAndGetUser } = require('../middleware/authMiddleware');
 const { canUsersChat, getBlockedUserIdsFor } = require('../utils/relationship');
 const { validateOutgoingMessageContent } = require('../utils/mediaValidation');
@@ -12,6 +13,7 @@ const {
   getMemberEntry,
   normalizeGroupSettings,
 } = require('../utils/groupHelpers');
+const { getChannelRoomName } = require('../utils/channelHelpers');
 const {
   REPLY_SELECT_FIELDS,
   USER_POPULATE_FIELDS,
@@ -206,7 +208,7 @@ const initializeSocket = (io) => {
     // Join personal room for 1-to-1 events and live room management
     socket.join(userId);
 
-    // Join all group rooms ("group:<id>") that this user belongs to
+    // Join all group rooms ("group:<id>") and followed channel rooms ("channel:<id>")
     Group.find({ 'members.user': userId })
       .select('_id')
       .lean()
@@ -216,6 +218,19 @@ const initializeSocket = (io) => {
       })
       .catch((err) => {
         console.error('Failed to join user group rooms:', err.message);
+      });
+
+    Follow.find({ user: userId })
+      .select('channel')
+      .lean()
+      .then((follows) => {
+        if (!socket.connected) return;
+        follows.forEach((f) => {
+          if (f?.channel) socket.join(getChannelRoomName(f.channel));
+        });
+      })
+      .catch((err) => {
+        console.error('Failed to join user channel rooms:', err.message);
       });
 
     // Track online status across multiple tabs

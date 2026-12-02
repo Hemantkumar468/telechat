@@ -13,6 +13,7 @@ import ChatPage from './pages/ChatPage';
 import Profile from './pages/Profile';
 import BlockedUsers from './pages/BlockedUsers';
 import JoinGroupPage from './pages/JoinGroupPage';
+import JoinChannelPage from './pages/JoinChannelPage';
 import NotFound from './pages/NotFound';
 
 function App() {
@@ -28,6 +29,7 @@ function App() {
                 <Routes>
                   <Route path="/login" element={<Login />} />
                   <Route path="/join/:token" element={<JoinGroupPage />} />
+                  <Route path="/channel/join/:token" element={<JoinChannelPage />} />
 
                   <Route
                     path="/chat"

@@ -14,7 +14,10 @@ const sanitizePostLoginPath = (rawNext) => {
   if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) {
     return '';
   }
-  if (/^\/join\/[A-Za-z0-9_-]{16,64}$/.test(trimmed)) {
+  if (/^\/(?:join|channel\/join)\/[A-Za-z0-9_-]{16,64}$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^\/chat\?channel=[a-zA-Z0-9_-]{3,40}$/.test(trimmed)) {
     return trimmed;
   }
   return '';

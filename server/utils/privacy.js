@@ -1,9 +1,12 @@
+const mongoose = require('mongoose');
 const Connection = require('../models/Connection');
+const { getBlockedUserIdsFor } = require('./relationship');
 const { AppError, ERROR_CODES } = require('./AppError');
 
 const ALLOWED_THEMES = new Set(['light', 'dark', 'system']);
 const ALLOWED_PRIVACY = new Set(['everyone', 'contacts', 'nobody']);
 const ALLOWED_WHO_CAN_MESSAGE = new Set(['everyone', 'contacts']);
+const ALLOWED_STATUS_PRIVACY = new Set(['contacts', 'selected', 'exceptWho']);
 const ALLOWED_SETTINGS_KEYS = new Set(['theme', 'notifications', 'privacy']);
 const ALLOWED_NOTIFICATION_KEYS = new Set(['sound', 'preview']);
 const ALLOWED_PRIVACY_KEYS = new Set([
@@ -13,6 +16,9 @@ const ALLOWED_PRIVACY_KEYS = new Set([
   'lastSeen',
   'onlineStatus',
   'whoCanMessageMe',
+  'statusPrivacy',
+  'statusSelectedUsers',
+  'statusExceptUsers',
 ]);
 
 const DEFAULT_SETTINGS = {
@@ -28,11 +34,77 @@ const DEFAULT_SETTINGS = {
     lastSeen: 'everyone',
     onlineStatus: 'everyone',
     whoCanMessageMe: 'everyone',
+    statusPrivacy: 'contacts',
+    statusSelectedUsers: [],
+    statusExceptUsers: [],
   },
 };
 
 const isPlainObject = (val) =>
   Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+
+const normalizeStatusPrivacyValue = (rawValue) => {
+  if (typeof rawValue !== 'string') return '';
+  const trimmed = rawValue.trim();
+  if (trimmed === 'except' || trimmed.toLowerCase() === 'exceptwho') {
+    return 'exceptWho';
+  }
+  return ALLOWED_STATUS_PRIVACY.has(trimmed) ? trimmed : '';
+};
+
+const normalizeStoredUserIdArray = (rawList) => {
+  if (!Array.isArray(rawList)) return [];
+  const seen = new Set();
+  const normalized = [];
+  rawList.forEach((item) => {
+    const idStr = (item?._id || item)?.toString?.().trim() || '';
+    if (mongoose.Types.ObjectId.isValid(idStr) && !seen.has(idStr)) {
+      seen.add(idStr);
+      normalized.push(idStr);
+    }
+  });
+  return normalized;
+};
+
+const parseAudienceUserIdArray = (rawList) => {
+  if (!Array.isArray(rawList)) {
+    throw new AppError(
+      'Please choose a valid list of contacts.',
+      400,
+      ERROR_CODES.VALIDATION_ERROR
+    );
+  }
+  if (rawList.length > 500) {
+    throw new AppError(
+      'You can select up to 500 contacts at a time.',
+      400,
+      ERROR_CODES.VALIDATION_ERROR
+    );
+  }
+
+  const seen = new Set();
+  const ids = [];
+  for (const item of rawList) {
+    const idStr =
+      typeof item === 'string'
+        ? item.trim()
+        : item && typeof item === 'object' && typeof item._id === 'string'
+        ? item._id.trim()
+        : '';
+    if (!mongoose.Types.ObjectId.isValid(idStr)) {
+      throw new AppError(
+        'One or more selected contacts look invalid.',
+        400,
+        ERROR_CODES.VALIDATION_ERROR
+      );
+    }
+    if (!seen.has(idStr)) {
+      seen.add(idStr);
+      ids.push(idStr);
+    }
+  }
+  return ids;
+};
 
 /**
  * Merges stored user settings with safe defaults so legacy user documents always work.
@@ -70,6 +142,15 @@ const normalizeSettings = (rawSettings = {}) => ({
     whoCanMessageMe: ALLOWED_WHO_CAN_MESSAGE.has(rawSettings?.privacy?.whoCanMessageMe)
       ? rawSettings.privacy.whoCanMessageMe
       : DEFAULT_SETTINGS.privacy.whoCanMessageMe,
+    statusPrivacy:
+      normalizeStatusPrivacyValue(rawSettings?.privacy?.statusPrivacy) ||
+      DEFAULT_SETTINGS.privacy.statusPrivacy,
+    statusSelectedUsers: normalizeStoredUserIdArray(
+      rawSettings?.privacy?.statusSelectedUsers
+    ),
+    statusExceptUsers: normalizeStoredUserIdArray(
+      rawSettings?.privacy?.statusExceptUsers
+    ),
   },
 });
 
@@ -107,6 +188,27 @@ const sanitizeLegacyAvatar = (avatar) =>
   typeof avatar === 'string' && !avatar.includes('res.cloudinary.com/') ? avatar : '';
 
 /**
+ * Resolves a safe non-empty display name for any user record (falling back to email prefix,
+ * username, or "Unknown user" when legacy/null/empty names exist in MongoDB).
+ */
+const resolveUserDisplayName = (userDoc) => {
+  const rawName = typeof userDoc?.name === 'string' ? userDoc.name.trim() : '';
+  if (rawName) return rawName;
+
+  const rawEmail = typeof userDoc?.email === 'string' ? userDoc.email.trim() : '';
+  if (rawEmail && rawEmail.includes('@')) {
+    const prefix = rawEmail.split('@')[0].trim();
+    if (prefix) return prefix;
+  }
+
+  const rawUsername =
+    typeof userDoc?.username === 'string' ? userDoc.username.trim() : '';
+  if (rawUsername) return rawUsername;
+
+  return 'Unknown user';
+};
+
+/**
  * Formats a user object according to the target user's privacy settings and relationship.
  * Hidden fields are completely omitted from the output object (never leaked to the client).
  */
@@ -118,11 +220,12 @@ const formatUserForViewer = (
   const plain = typeof userDoc.toObject === 'function' ? userDoc.toObject() : userDoc;
   const settings = normalizeSettings(plain.settings);
   const safePublicAvatar = sanitizeLegacyAvatar(plain.avatar);
+  const safeName = resolveUserDisplayName(plain);
 
   if (isSelf) {
     return {
       _id: plain._id,
-      name: plain.name,
+      name: safeName,
       email: plain.email,
       username: plain.username || null,
       bio: plain.bio || '',
@@ -138,7 +241,7 @@ const formatUserForViewer = (
   if (isBlocked) {
     return {
       _id: plain._id,
-      name: plain.name,
+      name: safeName,
       createdAt: plain.createdAt,
     };
   }
@@ -164,7 +267,7 @@ const formatUserForViewer = (
 
   const formatted = {
     _id: plain._id,
-    name: plain.name,
+    name: safeName,
     canSeeOnline,
     createdAt: plain.createdAt,
   };
@@ -214,18 +317,19 @@ const buildViewedProfile = (
   const plain = typeof userDoc.toObject === 'function' ? userDoc.toObject() : userDoc;
   const settings = normalizeSettings(plain.settings);
   const safePublicAvatar = sanitizeLegacyAvatar(plain.avatar);
+  const safeName = resolveUserDisplayName(plain);
 
   if (isBlocked) {
     return {
       _id: plain._id,
-      name: plain.name,
+      name: safeName,
     };
   }
 
   if (isSelf) {
     return {
       _id: plain._id,
-      name: plain.name,
+      name: safeName,
       ...(plain.username ? { username: plain.username } : {}),
       ...(plain.bio ? { bio: plain.bio } : {}),
       ...(plain.email ? { email: plain.email } : {}),
@@ -358,15 +462,66 @@ const validatePrivacyPatch = (privacyBody) => {
           ERROR_CODES.VALIDATION_ERROR
         );
       }
+      mongoSet[`settings.privacy.${pk}`] = value;
+    } else if (pk === 'statusPrivacy') {
+      const normalizedStatusPrivacy = normalizeStatusPrivacyValue(value);
+      if (!normalizedStatusPrivacy) {
+        throw new AppError(
+          'Please pick My contacts, Only share with, or My contacts except.',
+          400,
+          ERROR_CODES.VALIDATION_ERROR
+        );
+      }
+      mongoSet[`settings.privacy.${pk}`] = normalizedStatusPrivacy;
+    } else if (pk === 'statusSelectedUsers' || pk === 'statusExceptUsers') {
+      mongoSet[`settings.privacy.${pk}`] = parseAudienceUserIdArray(value);
     } else if (!ALLOWED_PRIVACY.has(value)) {
       throw new AppError(
         'Please pick Everyone, My contacts, or Nobody.',
         400,
         ERROR_CODES.VALIDATION_ERROR
       );
+    } else {
+      mongoSet[`settings.privacy.${pk}`] = value;
     }
+  }
 
-    mongoSet[`settings.privacy.${pk}`] = value;
+  return mongoSet;
+};
+
+/**
+ * Restricts status audience lists saved in privacy settings to the user's accepted,
+ * non-blocked contacts (never strangers or blocked users).
+ */
+const sanitizeStatusPrivacyPatch = async (ownerId, mongoSet) => {
+  const hasSelected = Object.prototype.hasOwnProperty.call(
+    mongoSet,
+    'settings.privacy.statusSelectedUsers'
+  );
+  const hasExcept = Object.prototype.hasOwnProperty.call(
+    mongoSet,
+    'settings.privacy.statusExceptUsers'
+  );
+  if (!hasSelected && !hasExcept) {
+    return mongoSet;
+  }
+
+  const myIdStr = ownerId.toString();
+  const [contactSet, blockedIds] = await Promise.all([
+    getAcceptedContactIdSet(ownerId),
+    getBlockedUserIdsFor(ownerId),
+  ]);
+  const blockedSet = new Set(blockedIds);
+
+  if (hasSelected) {
+    mongoSet['settings.privacy.statusSelectedUsers'] = mongoSet[
+      'settings.privacy.statusSelectedUsers'
+    ].filter((uid) => uid !== myIdStr && contactSet.has(uid) && !blockedSet.has(uid));
+  }
+  if (hasExcept) {
+    mongoSet['settings.privacy.statusExceptUsers'] = mongoSet[
+      'settings.privacy.statusExceptUsers'
+    ].filter((uid) => uid !== myIdStr && contactSet.has(uid) && !blockedSet.has(uid));
   }
 
   return mongoSet;
@@ -456,13 +611,16 @@ const validateSettingsPatch = (body) => {
 module.exports = {
   DEFAULT_SETTINGS,
   ALLOWED_PRIVACY_KEYS,
+  normalizeStatusPrivacyValue,
   normalizeSettings,
   canViewerSeeField,
   canViewerSeeLastSeen,
   canViewerMessageOrRequest,
+  resolveUserDisplayName,
   formatUserForViewer,
   buildViewedProfile,
   getAcceptedContactIdSet,
   validatePrivacyPatch,
+  sanitizeStatusPrivacyPatch,
   validateSettingsPatch,
 };

@@ -1,20 +1,15 @@
 import React, { useState, useEffect } from 'react';
+import { getSafeInitials, getUserDisplayName } from '../utils/userDisplay';
 
 const AVATAR_COLORS = ['#e17076', '#7bc862', '#65aadd', '#a695e7', '#ee7aae', '#faa774'];
 
 const getFallbackColor = (name = '') => {
+  const safe = typeof name === 'string' ? name : '';
   let hash = 0;
-  for (let i = 0; i < name.length; i += 1) {
-    hash = name.charCodeAt(i) + ((hash << 5) - hash);
+  for (let i = 0; i < safe.length; i += 1) {
+    hash = safe.charCodeAt(i) + ((hash << 5) - hash);
   }
   return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
-};
-
-const getInitials = (name = '') => {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return '?';
-  if (parts.length === 1) return parts[0][0].toUpperCase();
-  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 };
 
 /**
@@ -29,13 +24,15 @@ const Avatar = ({ user, size = 44, isOnline = false }) => {
   }, [user?.avatar]);
 
   const showImage = Boolean(user?.avatar) && !imgFailed;
+  const resolvedName = getUserDisplayName(user, 'Unknown user');
+  const initials = getSafeInitials(user);
 
   return (
     <div className="avatar-wrap" style={{ width: size, height: size }}>
       {showImage ? (
         <img
           src={user.avatar}
-          alt={user.name || 'User avatar'}
+          alt={resolvedName}
           className="avatar-img"
           style={{ width: size, height: size }}
           referrerPolicy="no-referrer"
@@ -48,10 +45,10 @@ const Avatar = ({ user, size = 44, isOnline = false }) => {
             width: size,
             height: size,
             fontSize: Math.max(13, Math.round(size * 0.38)),
-            backgroundColor: getFallbackColor(user?.name),
+            backgroundColor: getFallbackColor(resolvedName),
           }}
         >
-          {getInitials(user?.name)}
+          {initials}
         </div>
       )}
 

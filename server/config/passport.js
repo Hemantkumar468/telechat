@@ -22,8 +22,10 @@ passport.use(
         const email = rawEmail ? rawEmail.trim().toLowerCase() : null;
         const avatar =
           profile?.photos && profile.photos[0] ? profile.photos[0].value : '';
+        const rawDisplayName =
+          typeof profile?.displayName === 'string' ? profile.displayName.trim() : '';
         const name =
-          profile?.displayName || (email ? email.split('@')[0] : 'Google User');
+          rawDisplayName || (email ? email.split('@')[0] : 'Unknown user');
 
         if (!email || !googleId) {
           console.error('[Passport GoogleStrategy Error]', {
@@ -40,6 +42,16 @@ passport.use(
         let user = await User.findOne({ googleId });
 
         if (user) {
+          let dirty = false;
+          if (!String(user.name || '').trim()) {
+            user.name = name;
+            dirty = true;
+          }
+          if (!user.avatar && !user.avatarKey && avatar) {
+            user.avatar = avatar;
+            dirty = true;
+          }
+          if (dirty) await user.save();
           return done(null, user);
         }
 
@@ -47,6 +59,7 @@ passport.use(
         user = await User.findOne({ email });
         if (user) {
           user.googleId = googleId;
+          if (!String(user.name || '').trim()) user.name = name;
           if (!user.avatar && !user.avatarKey && avatar) user.avatar = avatar;
           await user.save();
           return done(null, user);

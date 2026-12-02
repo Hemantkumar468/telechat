@@ -67,7 +67,7 @@ export const syncExistingPushSubscription = async () => {
     if (!sub) return false;
     await apiFetch('/api/push/subscribe', {
       method: 'POST',
-      data: { subscription: sub.toJSON() },
+      body: { subscription: sub.toJSON() },
     });
     return true;
   } catch {
@@ -109,7 +109,7 @@ export const subscribeToCallPush = async () => {
 
   await apiFetch('/api/push/subscribe', {
     method: 'POST',
-    data: { subscription: subscription.toJSON() },
+    body: { subscription: subscription.toJSON() },
   });
 
   return subscription;

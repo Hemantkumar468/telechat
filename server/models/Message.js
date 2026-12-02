@@ -25,6 +25,21 @@ const callMetaSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const statusReplySchema = new mongoose.Schema(
+  {
+    statusId: { type: mongoose.Schema.Types.ObjectId, ref: 'Status' },
+    owner: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    ownerName: { type: String, default: '', trim: true, maxlength: 80 },
+    type: { type: String, enum: ['text', 'image', 'video'], default: 'text' },
+    text: { type: String, default: '', trim: true, maxlength: 200 },
+    caption: { type: String, default: '', trim: true, maxlength: 200 },
+    backgroundColor: { type: String, default: '' },
+    mediaKey: { type: String, default: '' },
+    mediaMimeType: { type: String, default: '' },
+  },
+  { _id: false }
+);
+
 const receiptEntrySchema = new mongoose.Schema(
   {
     user: {
@@ -98,6 +113,10 @@ const messageSchema = new mongoose.Schema({
   },
   callMeta: {
     type: callMetaSchema,
+    default: undefined,
+  },
+  statusReply: {
+    type: statusReplySchema,
     default: undefined,
   },
   duration: {

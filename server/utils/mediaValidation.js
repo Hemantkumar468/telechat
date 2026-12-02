@@ -3,6 +3,9 @@ const { AppError, ERROR_CODES } = require('./AppError');
 
 const MB = 1024 * 1024;
 const MAX_AUDIO_DURATION_SECONDS = 300; // 5 minutes
+const MAX_STATUS_IMAGE_BYTES = 10 * MB;
+const MAX_STATUS_VIDEO_BYTES = 50 * MB;
+const MAX_STATUS_VIDEO_DURATION_SECONDS = 30;
 
 // Single source of truth for allowed media categories, MIME types, extensions, and size limits
 const MEDIA_RULES = {
@@ -410,14 +413,281 @@ const validateOutgoingMessageContent = (
   };
 };
 
+/**
+ * Parses duration (in seconds) from an MP4 `moov/mvhd` atom if present.
+ * Returns null if the atom cannot be found or has no positive duration.
+ */
+const extractMp4DurationSeconds = (buffer) => {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 16) return null;
+
+  const readBoxHeader = (offset, limit) => {
+    if (offset + 8 > limit) return null;
+    const rawSize = buffer.readUInt32BE(offset);
+    const type = buffer.subarray(offset + 4, offset + 8).toString('ascii');
+    if (rawSize === 1) {
+      if (offset + 16 > limit) return null;
+      const bigSize = buffer.readBigUInt64BE(offset + 8);
+      if (bigSize < 16n || bigSize > BigInt(limit - offset)) return null;
+      return { type, headerSize: 16, end: offset + Number(bigSize) };
+    }
+    if (rawSize === 0) {
+      return { type, headerSize: 8, end: limit };
+    }
+    if (rawSize < 8 || offset + rawSize > limit) return null;
+    return { type, headerSize: 8, end: offset + rawSize };
+  };
+
+  let offset = 0;
+  let steps = 0;
+  while (offset + 8 <= buffer.length && steps < 500) {
+    steps += 1;
+    const box = readBoxHeader(offset, buffer.length);
+    if (!box) break;
+
+    if (box.type === 'moov') {
+      let childOffset = offset + box.headerSize;
+      let childSteps = 0;
+      while (childOffset + 8 <= box.end && childSteps < 500) {
+        childSteps += 1;
+        const child = readBoxHeader(childOffset, box.end);
+        if (!child) break;
+        if (child.type === 'mvhd') {
+          const payloadStart = childOffset + child.headerSize;
+          if (payloadStart >= child.end) return null;
+          const version = buffer[payloadStart];
+          if (version === 0 && payloadStart + 20 <= child.end) {
+            const timescale = buffer.readUInt32BE(payloadStart + 12);
+            const duration = buffer.readUInt32BE(payloadStart + 16);
+            if (timescale > 0 && duration > 0) {
+              return duration / timescale;
+            }
+          } else if (version === 1 && payloadStart + 32 <= child.end) {
+            const timescale = buffer.readUInt32BE(payloadStart + 20);
+            const duration = Number(buffer.readBigUInt64BE(payloadStart + 24));
+            if (timescale > 0 && duration > 0 && Number.isFinite(duration)) {
+              return duration / timescale;
+            }
+          }
+          return null;
+        }
+        childOffset = child.end;
+      }
+    }
+
+    offset = box.end;
+  }
+
+  return null;
+};
+
+/**
+ * Parses duration (in seconds) from a WebM EBML `Segment -> Info` section if present.
+ */
+const extractWebmDurationSeconds = (buffer) => {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 16) return null;
+
+  const readEbmlId = (pos, limit) => {
+    if (pos >= limit) return null;
+    const first = buffer[pos];
+    let len = 0;
+    if (first & 0x80) len = 1;
+    else if (first & 0x40) len = 2;
+    else if (first & 0x20) len = 3;
+    else if (first & 0x10) len = 4;
+    else return null;
+    if (pos + len > limit) return null;
+
+    let id = 0;
+    for (let i = 0; i < len; i += 1) {
+      id = id * 256 + buffer[pos + i];
+    }
+    return { id, len };
+  };
+
+  const readEbmlSize = (pos, limit) => {
+    if (pos >= limit) return null;
+    const first = buffer[pos];
+    let len = 0;
+    let mask = 0x80;
+    for (let i = 1; i <= 8; i += 1) {
+      if (first & mask) {
+        len = i;
+        break;
+      }
+      mask >>= 1;
+    }
+    if (!len || pos + len > limit) return null;
+
+    let val = BigInt(first & ~mask);
+    let allOnes = (first & ~mask) === mask - 1;
+    for (let i = 1; i < len; i += 1) {
+      const b = buffer[pos + i];
+      if (b !== 0xff) allOnes = false;
+      val = (val << 8n) | BigInt(b);
+    }
+
+    return {
+      len,
+      unknown: allOnes,
+      size: allOnes ? limit - (pos + len) : Number(val),
+    };
+  };
+
+  const readUint = (pos, size) => {
+    if (size < 1 || size > 8 || pos + size > buffer.length) return null;
+    let val = 0n;
+    for (let i = 0; i < size; i += 1) {
+      val = (val << 8n) | BigInt(buffer[pos + i]);
+    }
+    return Number(val);
+  };
+
+  const findElement = (start, end, targetId, maxElements = 300) => {
+    let pos = start;
+    let count = 0;
+    while (pos < end && count < maxElements) {
+      count += 1;
+      const idInfo = readEbmlId(pos, end);
+      if (!idInfo) break;
+      const sizeInfo = readEbmlSize(pos + idInfo.len, end);
+      if (!sizeInfo || !Number.isFinite(sizeInfo.size) || sizeInfo.size < 0) break;
+      const dataStart = pos + idInfo.len + sizeInfo.len;
+      const dataEnd = Math.min(end, dataStart + sizeInfo.size);
+      if (idInfo.id === targetId) {
+        return { dataStart, dataEnd, size: dataEnd - dataStart };
+      }
+      if (dataEnd <= pos) break;
+      pos = dataEnd;
+    }
+    return null;
+  };
+
+  const segment = findElement(0, buffer.length, 0x18538067, 50);
+  if (!segment) return null;
+
+  const info = findElement(segment.dataStart, segment.dataEnd, 0x1549a966, 200);
+  if (!info) return null;
+
+  let timecodeScale = 1000000;
+  let rawDuration = null;
+  let pos = info.dataStart;
+  let steps = 0;
+
+  while (pos < info.dataEnd && steps < 200) {
+    steps += 1;
+    const idInfo = readEbmlId(pos, info.dataEnd);
+    if (!idInfo) break;
+    const sizeInfo = readEbmlSize(pos + idInfo.len, info.dataEnd);
+    if (!sizeInfo || !Number.isFinite(sizeInfo.size) || sizeInfo.size < 0) break;
+    const dataStart = pos + idInfo.len + sizeInfo.len;
+    const dataEnd = Math.min(info.dataEnd, dataStart + sizeInfo.size);
+
+    if (idInfo.id === 0x2ad7b1) {
+      const scale = readUint(dataStart, dataEnd - dataStart);
+      if (scale && scale > 0) timecodeScale = scale;
+    } else if (idInfo.id === 0x4489) {
+      const durSize = dataEnd - dataStart;
+      if (durSize === 4 && dataStart + 4 <= info.dataEnd) {
+        rawDuration = buffer.readFloatBE(dataStart);
+      } else if (durSize === 8 && dataStart + 8 <= info.dataEnd) {
+        rawDuration = buffer.readDoubleBE(dataStart);
+      }
+    }
+
+    if (rawDuration !== null) break;
+    if (dataEnd <= pos) break;
+    pos = dataEnd;
+  }
+
+  if (typeof rawDuration === 'number' && Number.isFinite(rawDuration) && rawDuration > 0) {
+    return (rawDuration * timecodeScale) / 1e9;
+  }
+
+  return null;
+};
+
+/**
+ * Reads video duration in seconds from MP4 or WebM container headers when present.
+ */
+const extractVideoDurationFromBuffer = (buffer, mimeType) => {
+  const normalized = String(mimeType || '').toLowerCase().split(';')[0].trim();
+  if (normalized === 'video/mp4') {
+    return extractMp4DurationSeconds(buffer);
+  }
+  if (normalized === 'video/webm') {
+    return extractWebmDurationSeconds(buffer);
+  }
+  return null;
+};
+
+/**
+ * Validates that an uploaded status video does not exceed 30 seconds using
+ * both real container metadata (when present) and optional client-supplied duration.
+ */
+const validateStatusVideoDuration = (buffer, mimeType, rawClientDuration) => {
+  let clientDuration = null;
+  if (rawClientDuration !== undefined && rawClientDuration !== null && rawClientDuration !== '') {
+    const parsedClient = Number(rawClientDuration);
+    if (
+      !Number.isFinite(parsedClient) ||
+      parsedClient <= 0 ||
+      parsedClient > MAX_STATUS_VIDEO_DURATION_SECONDS
+    ) {
+      throw new AppError(
+        'Video statuses can be up to 30 seconds long.',
+        400,
+        ERROR_CODES.VALIDATION_ERROR
+      );
+    }
+    clientDuration = parsedClient;
+  }
+
+  const containerDuration = extractVideoDurationFromBuffer(buffer, mimeType);
+  if (containerDuration !== null) {
+    if (
+      !Number.isFinite(containerDuration) ||
+      containerDuration <= 0 ||
+      containerDuration > MAX_STATUS_VIDEO_DURATION_SECONDS + 0.5
+    ) {
+      throw new AppError(
+        'Video statuses can be up to 30 seconds long.',
+        400,
+        ERROR_CODES.VALIDATION_ERROR
+      );
+    }
+    return Math.min(
+      MAX_STATUS_VIDEO_DURATION_SECONDS,
+      Math.max(1, Math.round(containerDuration))
+    );
+  }
+
+  if (clientDuration !== null) {
+    return Math.min(
+      MAX_STATUS_VIDEO_DURATION_SECONDS,
+      Math.max(1, Math.round(clientDuration))
+    );
+  }
+
+  throw new AppError(
+    'Could not check how long this video is. Please pick a shorter video up to 30 seconds.',
+    400,
+    ERROR_CODES.VALIDATION_ERROR
+  );
+};
+
 module.exports = {
   MEDIA_RULES,
   MAX_UPLOAD_BYTES,
   MAX_AUDIO_DURATION_SECONDS,
+  MAX_STATUS_IMAGE_BYTES,
+  MAX_STATUS_VIDEO_BYTES,
+  MAX_STATUS_VIDEO_DURATION_SECONDS,
   verifyAudioMagicBytes,
   verifyFileMagicBytes,
   sanitizeFilename,
   validateUploadedFile,
   validateSocketMediaPayload,
   validateOutgoingMessageContent,
+  extractVideoDurationFromBuffer,
+  validateStatusVideoDuration,
 };

@@ -34,6 +34,7 @@ const authRoutes = require('./routes/auth');
 const apiRoutes = require('./routes/api');
 const { notFound, errorHandler } = require('./middleware/errorHandler');
 const initializeSocket = require('./socket/socketHandler');
+const { startStatusCleanupJob } = require('./jobs/statusCleanupJob');
 
 const app = express();
 const server = http.createServer(app);
@@ -161,6 +162,7 @@ const startServer = async () => {
   try {
     await connectDB();
     console.log('MongoDB connected');
+    startStatusCleanupJob();
 
     server.listen(PORT, () => {
       console.log(`Server is running on port ${PORT}`);

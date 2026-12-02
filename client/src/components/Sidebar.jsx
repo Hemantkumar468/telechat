@@ -4,8 +4,11 @@ import { useSocket } from '../context/SocketContext';
 import Avatar from './Avatar';
 import Logo from './Logo';
 import CallsHistory from './CallsHistory';
+import StatusTab from './StatusTab';
+import ChannelsTab from './ChannelsTab';
 import { FRIENDLY_MESSAGES } from '../utils/errorMessages';
 import { SETTINGS_COPY } from '../utils/settingsCopy';
+import { getUserDisplayName } from '../utils/userDisplay';
 
 const formatSidebarTime = (isoDate) => {
   if (!isoDate) return '';
@@ -50,6 +53,36 @@ const Sidebar = ({
   mentionCounts = {},
   onOpenSettings,
   settingsButtonRef,
+  myStatuses = [],
+  statusFeed = [],
+  loadingStatuses = false,
+  statusLoadError = '',
+  hasMoreStatusFeed = false,
+  loadingMoreStatuses = false,
+  onLoadMoreStatuses,
+  onRetryStatuses,
+  onOpenStatusCreate,
+  onOpenMyStatus,
+  onOpenContactStatus,
+  onOpenStatusPrivacy,
+  unseenStatusCount = 0,
+  myChannels = [],
+  loadingMyChannels = false,
+  myChannelsError = '',
+  hasMoreMyChannels = false,
+  loadingMoreMyChannels = false,
+  onLoadMoreMyChannels,
+  onRetryMyChannels,
+  selectedChannel = null,
+  onSelectChannel,
+  onFollowChannel,
+  onOpenCreateChannel,
+  createChannelBtnRef,
+  channelUnreadTotal = 0,
+  notificationUnreadCount = 0,
+  notificationsOpen = false,
+  onToggleNotifications,
+  bellButtonRef,
 }) => {
   const { user } = useAuth();
   const { isConnected, onlineUserIds } = useSocket();
@@ -72,9 +105,19 @@ const Sidebar = ({
         );
       case 'outgoing_pending':
         return (
-          <button type="button" className="action-btn action-muted" disabled>
-            Pending
-          </button>
+          <div className="search-pending-actions">
+            <span className="action-pending-pill">Pending</span>
+            {targetUser.requestId && (
+              <button
+                type="button"
+                className="action-btn action-secondary"
+                disabled={isBusy}
+                onClick={() => onCancelRequest(targetUser.requestId, targetUser._id)}
+              >
+                {isBusy ? '...' : 'Cancel'}
+              </button>
+            )}
+          </div>
         );
       case 'incoming_pending':
         return (
@@ -120,7 +163,7 @@ const Sidebar = ({
         <div className="sidebar-me">
           <Avatar user={user} size={40} isOnline={isConnected} />
           <div className="sidebar-me-info">
-            <div className="sidebar-me-name">{user?.name}</div>
+            <div className="sidebar-me-name">{getUserDisplayName(user)}</div>
             <div className={`socket-pill ${isConnected ? '' : 'offline'}`}>
               {isConnected ? 'Connected' : FRIENDLY_MESSAGES.SOCKET_RECONNECTING}
             </div>
@@ -128,6 +171,42 @@ const Sidebar = ({
         </div>
 
         <div className="sidebar-header-actions">
+          <button
+            ref={bellButtonRef}
+            type="button"
+            className="settings-icon-btn notification-bell-btn"
+            onClick={onToggleNotifications}
+            title="Notifications"
+            aria-label="Notifications"
+            aria-expanded={notificationsOpen}
+            aria-haspopup="dialog"
+          >
+            <svg
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+            </svg>
+            {notificationUnreadCount > 0 && (
+              <span className="notification-bell-badge" aria-hidden="true">
+                {notificationUnreadCount > 99 ? '99+' : notificationUnreadCount}
+              </span>
+            )}
+          </button>
+          <span className="sr-only" aria-live="polite">
+            {notificationUnreadCount > 0
+              ? `${notificationUnreadCount} unread notifications`
+              : ''}
+          </span>
+
           <button
             ref={settingsButtonRef}
             type="button"
@@ -154,7 +233,7 @@ const Sidebar = ({
         </div>
       </div>
 
-      {/* Navigation Tabs: Chats | Calls | Search | Requests */}
+      {/* Navigation Tabs: Chats | Status | Calls | Search | Requests */}
       <nav className="sidebar-tabs" aria-label="Sidebar sections">
         <button
           type="button"
@@ -162,6 +241,36 @@ const Sidebar = ({
           onClick={() => onTabChange('chats')}
         >
           Chats
+        </button>
+
+        <button
+          type="button"
+          className={`sidebar-tab ${activeTab === 'status' ? 'active' : ''}`}
+          onClick={() => onTabChange('status')}
+        >
+          <span>Status</span>
+          {unseenStatusCount > 0 && (
+            <span
+              className="status-tab-dot"
+              aria-label={`${unseenStatusCount} unseen status updates`}
+            />
+          )}
+        </button>
+
+        <button
+          type="button"
+          className={`sidebar-tab ${activeTab === 'channels' ? 'active' : ''}`}
+          onClick={() => onTabChange('channels')}
+        >
+          <span>Channels</span>
+          {channelUnreadTotal > 0 && (
+            <span
+              className="tab-badge"
+              aria-label={`${channelUnreadTotal} unread channel posts`}
+            >
+              {channelUnreadTotal > 99 ? '99+' : channelUnreadTotal}
+            </span>
+          )}
         </button>
 
         <button
@@ -339,7 +448,7 @@ const Sidebar = ({
 
                     <div className="user-row-body">
                       <div className="user-row-top">
-                        <span className="user-name">{contact.name}</span>
+                        <span className="user-name">{getUserDisplayName(contact)}</span>
                         {unread > 0 && <span className="unread-badge">{unread}</span>}
                       </div>
                       <div
@@ -398,7 +507,7 @@ const Sidebar = ({
                     <div className="search-row-user">
                       <Avatar user={resultUser} size={44} isOnline={isOnline} />
                       <div className="user-row-body">
-                        <div className="user-name">{resultUser.name}</div>
+                        <div className="user-name">{getUserDisplayName(resultUser)}</div>
                         <div className={`user-status ${isOnline ? 'online' : ''}`}>
                           {isOnline ? 'online' : 'offline'}
                         </div>
@@ -437,7 +546,7 @@ const Sidebar = ({
                       <div className="request-user">
                         <Avatar user={sender} size={42} />
                         <div className="user-row-body">
-                          <div className="user-name">{sender.name}</div>
+                          <div className="user-name">{getUserDisplayName(sender)}</div>
                           <div className="user-status">
                             {sender.email ||
                               (sender.username
@@ -485,7 +594,7 @@ const Sidebar = ({
                       <div className="request-user">
                         <Avatar user={target} size={42} />
                         <div className="user-row-body">
-                          <div className="user-name">{target.name}</div>
+                          <div className="user-name">{getUserDisplayName(target)}</div>
                           <div className="user-status">
                             {target.email ||
                               (target.username
@@ -515,6 +624,43 @@ const Sidebar = ({
 
       {/* Tab 4: Call History (Incoming / Outgoing / Missed / Duration) */}
       {activeTab === 'calls' && <CallsHistory onOpenChat={onMessageUser} />}
+
+      {/* Tab 5: Status (My Status & Contacts' Statuses) */}
+      {activeTab === 'status' && (
+        <StatusTab
+          user={user}
+          myStatuses={myStatuses}
+          statusFeed={statusFeed}
+          loading={loadingStatuses}
+          loadError={statusLoadError}
+          hasMoreFeed={hasMoreStatusFeed}
+          loadingMore={loadingMoreStatuses}
+          onLoadMoreFeed={onLoadMoreStatuses}
+          onRetry={onRetryStatuses}
+          onOpenCreate={onOpenStatusCreate}
+          onOpenMyStatus={onOpenMyStatus}
+          onOpenContactStatus={onOpenContactStatus}
+          onOpenStatusPrivacy={onOpenStatusPrivacy}
+        />
+      )}
+
+      {/* Tab 6: Channels (Following & Discover) */}
+      {activeTab === 'channels' && (
+        <ChannelsTab
+          myChannels={myChannels}
+          loadingMyChannels={loadingMyChannels}
+          myChannelsError={myChannelsError}
+          hasMoreMyChannels={hasMoreMyChannels}
+          loadingMoreMyChannels={loadingMoreMyChannels}
+          onLoadMoreMyChannels={onLoadMoreMyChannels}
+          onRetryMyChannels={onRetryMyChannels}
+          selectedChannel={selectedChannel}
+          onSelectChannel={onSelectChannel}
+          onFollowChannel={onFollowChannel}
+          onOpenCreateChannel={onOpenCreateChannel}
+          createChannelBtnRef={createChannelBtnRef}
+        />
+      )}
     </aside>
   );
 };

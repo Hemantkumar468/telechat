@@ -144,6 +144,19 @@ export const SETTINGS_COPY = {
         ],
       },
     ],
+    statusPrivacy: {
+      label: 'Status privacy',
+      description: 'Who can see your 24-hour status updates',
+      options: [
+        { value: 'contacts', label: 'My contacts' },
+        { value: 'selected', label: 'Only share with' },
+        { value: 'exceptWho', label: 'Contacts except' },
+      ],
+      selectedEmptyError: 'Please choose at least one contact to share your status with.',
+      savedToast: 'Status privacy updated.',
+      saveContactsBtn: 'Save audience',
+      savingContactsBtn: 'Saving...',
+    },
   },
 
   blockedUsers: {

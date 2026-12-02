@@ -1714,6 +1714,65 @@ const ChatWindow = ({
           </button>
         )}
 
+        {msg.statusReply && (
+          <div
+            className="msg-status-reply-card"
+            style={
+              msg.statusReply.type === 'text' && msg.statusReply.backgroundColor
+                ? { borderLeftColor: msg.statusReply.backgroundColor }
+                : undefined
+            }
+            aria-label="Reply to status update"
+          >
+            <div className="msg-status-reply-copy">
+              <div className="msg-reply-author">
+                {msg.statusReply.owner === user?._id
+                  ? 'Your status'
+                  : `${msg.statusReply.ownerName || 'Contact'} · Status`}
+              </div>
+              <div className="msg-reply-snippet">
+                {msg.statusReply.type === 'text'
+                  ? msg.statusReply.text || 'Text status'
+                  : msg.statusReply.caption ||
+                    (msg.statusReply.type === 'video'
+                      ? 'Video status'
+                      : 'Photo status')}
+              </div>
+            </div>
+
+            {msg.statusReply.type === 'text' ? (
+              <span
+                className="msg-status-reply-swatch"
+                style={{
+                  backgroundColor: msg.statusReply.backgroundColor || '#0f766e',
+                }}
+                aria-hidden="true"
+              >
+                Aa
+              </span>
+            ) : msg.statusReply.type === 'image' &&
+              msg.statusReply.mediaUrl &&
+              !failedMediaIds[`sr-${msg._id}`] ? (
+              <img
+                src={msg.statusReply.mediaUrl}
+                alt="Status thumbnail"
+                className="msg-status-reply-thumb"
+                loading="lazy"
+                onError={() =>
+                  setFailedMediaIds((prev) => ({
+                    ...prev,
+                    [`sr-${msg._id}`]: true,
+                  }))
+                }
+              />
+            ) : (
+              <span className="msg-status-reply-badge" aria-hidden="true">
+                {msg.statusReply.type === 'video' ? '▶' : '📷'}
+              </span>
+            )}
+          </div>
+        )}
+
         {isUnavailable && (
           <div className="msg-file-unavailable" role="status">
             <span className="msg-unavailable-icon" aria-hidden="true">

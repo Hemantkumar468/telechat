@@ -205,21 +205,14 @@ const sendPushToSubscription = async (subscription, payloadObject, { ttl = 30 } 
 };
 
 /**
- * Sends a Web Push incoming/missed call notification to a user's registered devices.
- * Automatically removes expired push endpoints cleanly.
+ * Shared helper that delivers a Web Push payload to all PushSubscriptions of targetUserId
+ * and removes any expired 404/410 endpoints automatically.
  */
-const sendIncomingCallPushNotification = async ({
-  calleeId,
-  callerId,
-  callerName,
-  callType,
-  callId,
-  missed = false,
-}) => {
-  if (!isWebPushConfigured() || !calleeId) return;
+const deliverPushToUser = async (targetUserId, payload, { ttl = 120 } = {}) => {
+  if (!isWebPushConfigured() || !targetUserId) return;
 
   try {
-    const userDoc = await User.findById(calleeId)
+    const userDoc = await User.findById(targetUserId)
       .select('+pushSubscriptions')
       .lean();
     const subscriptions = Array.isArray(userDoc?.pushSubscriptions)
@@ -227,31 +220,8 @@ const sendIncomingCallPushNotification = async ({
       : [];
     if (subscriptions.length === 0) return;
 
-    const typeLabel = callType === 'video' ? 'video call' : 'voice call';
-    const senderLabel = callerName || 'TeleChat user';
-    const title = missed
-      ? `Missed ${typeLabel} from ${senderLabel}`
-      : `Incoming call from ${senderLabel}`;
-    const body = missed
-      ? 'Tap to view call history on TeleChat.'
-      : `Incoming ${typeLabel} — tap to open TeleChat and answer.`;
-
-    const payload = {
-      type: missed ? 'missed_call' : 'incoming_call',
-      title,
-      body,
-      callId: String(callId),
-      callerId: String(callerId),
-      callerName: callerName || 'TeleChat user',
-      callType: callType === 'video' ? 'video' : 'audio',
-      tag: `telechat-call-${callId}`,
-      url: `/chat?tab=calls&callFrom=${encodeURIComponent(String(callerId))}`,
-    };
-
     const results = await Promise.allSettled(
-      subscriptions.map((sub) =>
-        sendPushToSubscription(sub, payload, { ttl: missed ? 300 : 30 })
-      )
+      subscriptions.map((sub) => sendPushToSubscription(sub, payload, { ttl }))
     );
 
     const staleEndpoints = [];
@@ -263,7 +233,7 @@ const sendIncomingCallPushNotification = async ({
 
     if (staleEndpoints.length > 0) {
       await User.updateOne(
-        { _id: calleeId },
+        { _id: targetUserId },
         {
           $pull: {
             pushSubscriptions: { endpoint: { $in: staleEndpoints } },
@@ -276,6 +246,72 @@ const sendIncomingCallPushNotification = async ({
   }
 };
 
+/**
+ * Sends a Web Push incoming/missed call notification to a user's registered devices.
+ */
+const sendIncomingCallPushNotification = async ({
+  calleeId,
+  callerId,
+  callerName,
+  callType,
+  callId,
+  missed = false,
+}) => {
+  if (!isWebPushConfigured() || !calleeId) return;
+
+  const typeLabel = callType === 'video' ? 'video call' : 'voice call';
+  const senderLabel = callerName || 'TeleChat user';
+  const title = missed
+    ? `Missed ${typeLabel} from ${senderLabel}`
+    : `Incoming call from ${senderLabel}`;
+  const body = missed
+    ? 'Tap to view call history on TeleChat.'
+    : `Incoming ${typeLabel} — tap to open TeleChat and answer.`;
+
+  const payload = {
+    type: missed ? 'missed_call' : 'incoming_call',
+    title,
+    body,
+    callId: String(callId),
+    callerId: String(callerId),
+    callerName: callerName || 'TeleChat user',
+    callType: callType === 'video' ? 'video' : 'audio',
+    tag: `telechat-call-${callId}`,
+    url: `/chat?tab=calls&callFrom=${encodeURIComponent(String(callerId))}`,
+  };
+
+  await deliverPushToUser(calleeId, payload, { ttl: missed ? 300 : 30 });
+};
+
+/**
+ * Optional Web Push for connection requests & acceptances when the recipient tab is closed.
+ * Never used for chat messages.
+ */
+const sendConnectionWebPushNotification = async ({
+  recipientId,
+  actorId,
+  actorName,
+  type,
+  refId,
+}) => {
+  if (!isWebPushConfigured() || !recipientId) return;
+  const senderLabel = actorName || 'Someone';
+  const isAccepted = type === 'request_accepted';
+  const payload = {
+    type: isAccepted ? 'request_accepted' : 'request',
+    title: isAccepted ? 'Request accepted' : 'New connection request',
+    body: isAccepted
+      ? `${senderLabel} accepted your request`
+      : `${senderLabel} sent you a request`,
+    actorId: String(actorId || ''),
+    refId: String(refId || ''),
+    tag: `telechat-req-${refId || actorId}`,
+    url: isAccepted ? '/chat?tab=chats' : '/chat?tab=requests',
+  };
+
+  await deliverPushToUser(recipientId, payload, { ttl: 600 });
+};
+
 module.exports = {
   getVapidConfig,
   isWebPushConfigured,
@@ -283,4 +319,5 @@ module.exports = {
   encryptPushPayload,
   createVapidAuthorizationHeader,
   sendIncomingCallPushNotification,
+  sendConnectionWebPushNotification,
 };

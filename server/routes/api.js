@@ -9,6 +9,7 @@ const Connection = require('../models/Connection');
 const Block = require('../models/Block');
 const Call = require('../models/Call');
 const Group = require('../models/Group');
+const Notification = require('../models/Notification');
 const { protect, optionalProtect } = require('../middleware/authMiddleware');
 const {
   getBlockBetween,
@@ -51,6 +52,7 @@ const {
 const {
   normalizeSettings,
   canViewerMessageOrRequest,
+  resolveUserDisplayName,
   formatUserForViewer,
   buildViewedProfile,
   getAcceptedContactIdSet,
@@ -58,9 +60,21 @@ const {
 const { syncUserPresence, isUserOnline } = require('../socket/socketHandler');
 const { endCallsBetweenUsers } = require('../socket/callManager');
 const { getIceServersForUser } = require('../config/callConfig');
-const { getVapidConfig, isWebPushConfigured } = require('../utils/webPush');
+const {
+  getVapidConfig,
+  isWebPushConfigured,
+  sendConnectionWebPushNotification,
+} = require('../utils/webPush');
+const {
+  createAndEmitNotification,
+  syncRequestNotificationState,
+} = require('../utils/notificationHelpers');
 const groupRoutes = require('./groups');
 const settingsRoutes = require('./settings');
+const statusRoutes = require('./status');
+const channelRoutes = require('./channels');
+const notificationRoutes = require('./notifications');
+const { removeBlockedChannelFollowsBetweenUsers } = require('../utils/channelHelpers');
 const { AppError, ERROR_CODES, defaultCodeForStatus } = require('../utils/AppError');
 
 const router = express.Router();
@@ -146,8 +160,11 @@ router.get(
 // All /api routes below require a valid JWT cookie
 router.use(protect);
 
-// Mount group chat and settings routes under /api
+// Mount group chat, status, channel, notification, and settings routes under /api
 router.use('/groups', groupRoutes);
+router.use('/status', statusRoutes);
+router.use('/channels', channelRoutes);
+router.use('/notifications', notificationRoutes);
 router.use('/', settingsRoutes);
 
 // @route   GET /api/me
@@ -492,7 +509,7 @@ router.get(
         };
       })
       .filter(Boolean)
-      .sort((a, b) => a.name.localeCompare(b.name));
+      .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
 
     await hydrateAvatarUrls(contacts);
 
@@ -653,6 +670,30 @@ router.post(
         await Promise.all([syncUserPresence(io, myId), syncUserPresence(io, targetId)]);
       }
 
+      await Promise.all([
+        syncRequestNotificationState(io, {
+          userId: myId,
+          refId: existingConn._id,
+          actionStatus: 'accepted',
+        }),
+        createAndEmitNotification(io, {
+          userId: targetId,
+          type: 'request_accepted',
+          actorId: myId,
+          refId: existingConn._id,
+        }),
+      ]);
+
+      if (!isUserOnline(targetId)) {
+        sendConnectionWebPushNotification({
+          recipientId: targetId,
+          actorId: myId,
+          actorName: resolveUserDisplayName(req.user),
+          type: 'request_accepted',
+          refId: existingConn._id,
+        }).catch(() => {});
+      }
+
       return res.status(200).json({
         success: true,
         autoAccepted: true,
@@ -755,6 +796,24 @@ router.post(
 
     if (io) {
       io.to(targetId).emit('request:received', { request: safeForTarget });
+      io.to(myId).emit('request:sent', { request: safeForMe });
+    }
+
+    await createAndEmitNotification(io, {
+      userId: targetId,
+      type: 'request',
+      actorId: myId,
+      refId: connection._id,
+    });
+
+    if (!isUserOnline(targetId)) {
+      sendConnectionWebPushNotification({
+        recipientId: targetId,
+        actorId: myId,
+        actorName: resolveUserDisplayName(req.user),
+        type: 'request',
+        refId: connection._id,
+      }).catch(() => {});
     }
 
     res.status(201).json({
@@ -850,6 +909,30 @@ router.patch(
       await Promise.all([syncUserPresence(io, myId), syncUserPresence(io, requesterId)]);
     }
 
+    await Promise.all([
+      syncRequestNotificationState(io, {
+        userId: myId,
+        refId: connection._id,
+        actionStatus: 'accepted',
+      }),
+      createAndEmitNotification(io, {
+        userId: requesterId,
+        type: 'request_accepted',
+        actorId: myId,
+        refId: connection._id,
+      }),
+    ]);
+
+    if (!isUserOnline(requesterId)) {
+      sendConnectionWebPushNotification({
+        recipientId: requesterId,
+        actorId: myId,
+        actorName: resolveUserDisplayName(req.user),
+        type: 'request_accepted',
+        refId: connection._id,
+      }).catch(() => {});
+    }
+
     res.status(200).json({
       success: true,
       request: safeForMe,
@@ -904,6 +987,12 @@ router.patch(
       io.to(myId).emit('request:rejected', payload);
     }
 
+    await syncRequestNotificationState(io, {
+      userId: myId,
+      refId: id,
+      actionStatus: 'rejected',
+    });
+
     res.status(200).json({
       success: true,
       request: connection,
@@ -955,6 +1044,12 @@ router.delete(
       io.to(recipientId).emit('request:cancelled', payload);
       io.to(myId).emit('request:cancelled', payload);
     }
+
+    await syncRequestNotificationState(io, {
+      userId: recipientId,
+      refId: id,
+      actionStatus: 'cancelled',
+    });
 
     res.status(200).json({
       success: true,
@@ -1012,7 +1107,18 @@ router.post(
       pairKey: Connection.buildPairKey(myId, targetId),
     });
 
+    // Clear any pending connection request notifications between blocked users
+    await Notification.deleteMany({
+      type: 'request',
+      $or: [
+        { user: myId, actor: targetId },
+        { user: targetId, actor: myId },
+      ],
+    });
+
     const io = req.app.get('io');
+    await removeBlockedChannelFollowsBetweenUsers(io, myId, targetId);
+
     if (io) {
       await endCallsBetweenUsers(io, myId, targetId, 'blocked');
       const payload = { byUserId: myId, blockedUserId: targetId };

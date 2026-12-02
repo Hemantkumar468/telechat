@@ -14,7 +14,13 @@ const isLegacyCloudinaryUrl = (url) =>
 const hydrateAvatarUrls = async (root) => {
   if (!root || typeof root !== 'object') return root;
 
-  const keyToTargets = new Map();
+  const avatarKeyToTargets = new Map();
+  const photoKeyToTargets = new Map();
+
+  const registerKey = (map, key, node) => {
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(node);
+  };
 
   const collect = (node) => {
     if (!node || typeof node !== 'object') return;
@@ -27,17 +33,24 @@ const hydrateAvatarUrls = async (root) => {
       node.avatar = '';
     }
 
-    const rawKey = node._avatarKey || node.avatarKey;
-    if (typeof rawKey === 'string' && rawKey) {
+    const rawAvatarKey = node._avatarKey || node.avatarKey;
+    if (typeof rawAvatarKey === 'string' && rawAvatarKey) {
       delete node._avatarKey;
       delete node.avatarKey;
-      if (!keyToTargets.has(rawKey)) {
-        keyToTargets.set(rawKey, []);
-      }
-      keyToTargets.get(rawKey).push(node);
+      registerKey(avatarKeyToTargets, rawAvatarKey, node);
     } else {
       if ('_avatarKey' in node) delete node._avatarKey;
       if ('avatarKey' in node) delete node.avatarKey;
+    }
+
+    const rawPhotoKey = node._photoKey || node.photoKey;
+    if (typeof rawPhotoKey === 'string' && rawPhotoKey) {
+      delete node._photoKey;
+      delete node.photoKey;
+      registerKey(photoKeyToTargets, rawPhotoKey, node);
+    } else {
+      if ('_photoKey' in node) delete node._photoKey;
+      if ('photoKey' in node) delete node.photoKey;
     }
 
     for (const val of Object.values(node)) {
@@ -49,14 +62,24 @@ const hydrateAvatarUrls = async (root) => {
 
   collect(root);
 
-  if (keyToTargets.size === 0) return root;
+  const uniqueKeys = Array.from(
+    new Set([...avatarKeyToTargets.keys(), ...photoKeyToTargets.keys()])
+  );
+  if (uniqueKeys.length === 0) return root;
 
   await Promise.all(
-    Array.from(keyToTargets.entries()).map(async ([key, targets]) => {
+    uniqueKeys.map(async (key) => {
       const url = await getPresignedGetUrl(key);
-      targets.forEach((target) => {
-        target.avatar = url || '';
-      });
+      if (avatarKeyToTargets.has(key)) {
+        avatarKeyToTargets.get(key).forEach((target) => {
+          target.avatar = url || '';
+        });
+      }
+      if (photoKeyToTargets.has(key)) {
+        photoKeyToTargets.get(key).forEach((target) => {
+          target.photo = url || '';
+        });
+      }
     })
   );
 
@@ -73,6 +96,28 @@ const hydrateMessageMedia = async (messageDoc) => {
     typeof messageDoc.toObject === 'function' ? messageDoc.toObject() : { ...messageDoc };
 
   await hydrateAvatarUrls(msg);
+
+  if (msg.statusReply && typeof msg.statusReply === 'object') {
+    const rawReply = msg.statusReply;
+    const rawMediaKey = rawReply.mediaKey;
+    const isMediaStatus = rawReply.type === 'image' || rawReply.type === 'video';
+    let mediaUrl = '';
+    if (isMediaStatus && typeof rawMediaKey === 'string' && rawMediaKey) {
+      mediaUrl = await getPresignedGetUrl(rawMediaKey);
+    }
+    msg.statusReply = {
+      statusId: rawReply.statusId?.toString?.() || rawReply.statusId || '',
+      owner: rawReply.owner?._id?.toString?.() || rawReply.owner?.toString?.() || '',
+      ownerName: rawReply.ownerName || '',
+      type: rawReply.type || 'text',
+      text: rawReply.text || '',
+      caption: rawReply.caption || '',
+      backgroundColor: rawReply.backgroundColor || '',
+      mediaMimeType: rawReply.mediaMimeType || '',
+      mediaUrl,
+      unavailable: isMediaStatus ? !mediaUrl : false,
+    };
+  }
 
   const isMediaType =
     msg.type && !['text', 'system'].includes(msg.type);

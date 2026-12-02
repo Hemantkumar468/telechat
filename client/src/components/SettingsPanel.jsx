@@ -18,7 +18,13 @@ import PrivacySettingsView from './settings/PrivacySettingsView';
 import BlockedUsersView from './settings/BlockedUsersView';
 import LogoutConfirmDialog from './settings/LogoutConfirmDialog';
 
-const SettingsPanel = ({ isOpen, onClose, returnFocusRef }) => {
+const SettingsPanel = ({
+  isOpen,
+  onClose,
+  returnFocusRef,
+  contacts = [],
+  initialSubView = 'main',
+}) => {
   const { user, logout, updateUser } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
@@ -48,7 +54,7 @@ const SettingsPanel = ({ isOpen, onClose, returnFocusRef }) => {
   useEffect(() => {
     if (isOpen && !wasOpenRef.current) {
       wasOpenRef.current = true;
-      setSubView('main');
+      setSubView(initialSubView || 'main');
       setShowLogoutConfirm(false);
       clearAvatarPreview();
       requestAnimationFrame(() => {
@@ -61,7 +67,7 @@ const SettingsPanel = ({ isOpen, onClose, returnFocusRef }) => {
         returnFocusRef?.current?.focus();
       });
     }
-  }, [isOpen, clearAvatarPreview, returnFocusRef]);
+  }, [isOpen, initialSubView, clearAvatarPreview, returnFocusRef]);
 
   // Revoke object URL if unmounted mid-preview
   useEffect(() => {
@@ -470,6 +476,7 @@ const SettingsPanel = ({ isOpen, onClose, returnFocusRef }) => {
         {subView === 'privacy' && (
           <PrivacySettingsView
             user={user}
+            contacts={contacts}
             onUserUpdated={updateUser}
             onToast={showToast}
           />

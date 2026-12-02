@@ -109,6 +109,7 @@ const formatMessageForViewer = async (
     base.type = 'text';
     base.text = DELETED_PLACEHOLDER_TEXT;
     base.file = undefined;
+    base.statusReply = undefined;
     base.duration = 0;
     base.mentions = [];
     base.forwarded = false;

@@ -22,6 +22,7 @@ const {
   normalizeSettings,
   formatUserForViewer,
   validatePrivacyPatch,
+  sanitizeStatusPrivacyPatch,
   validateSettingsPatch,
 } = require('../utils/privacy');
 const {
@@ -79,6 +80,7 @@ router.patch(
   '/settings',
   asyncHandler(async (req, res) => {
     const mongoSet = validateSettingsPatch(req.body);
+    await sanitizeStatusPrivacyPatch(req.user._id, mongoSet);
 
     const updatedUser = await User.findByIdAndUpdate(
       req.user._id,
@@ -140,6 +142,7 @@ router.patch(
   '/settings/privacy',
   asyncHandler(async (req, res) => {
     const mongoSet = validatePrivacyPatch(req.body);
+    await sanitizeStatusPrivacyPatch(req.user._id, mongoSet);
 
     const updatedUser = await User.findByIdAndUpdate(
       req.user._id,

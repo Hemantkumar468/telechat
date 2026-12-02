@@ -6,6 +6,7 @@ const { canUsersChat } = require('../utils/relationship');
 const { formatUserForViewer } = require('../utils/privacy');
 const { hydrateAvatarUrls } = require('../utils/s3Media');
 const { sendIncomingCallPushNotification } = require('../utils/webPush');
+const { createAndEmitNotification } = require('../utils/notificationHelpers');
 const { ERROR_CODES } = require('../utils/AppError');
 
 // Single authoritative server ring timeout: 20 seconds
@@ -281,6 +282,16 @@ const finalizeCallSession = async (
     startedAt: session.startedAt,
     endedAt,
   });
+
+  if (status === 'missed' && endReason !== 'blocked') {
+    await createAndEmitNotification(io, {
+      userId: session.calleeId,
+      type: 'missed_call',
+      actorId: session.callerId,
+      refId: session.callId,
+      callType: session.type,
+    });
+  }
 
   return serialized;
 };
