@@ -623,7 +623,9 @@ const Sidebar = ({
       )}
 
       {/* Tab 4: Call History (Incoming / Outgoing / Missed / Duration) */}
-      {activeTab === 'calls' && <CallsHistory onOpenChat={onMessageUser} />}
+      {activeTab === 'calls' && (
+        <CallsHistory onOpenChat={onMessageUser} onOpenGroup={onSelectGroup} />
+      )}
 
       {/* Tab 5: Status (My Status & Contacts' Statuses) */}
       {activeTab === 'status' && (

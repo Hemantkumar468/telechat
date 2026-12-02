@@ -253,6 +253,8 @@ const sendIncomingCallPushNotification = async ({
   calleeId,
   callerId,
   callerName,
+  groupId = '',
+  groupName = '',
   callType,
   callId,
   missed = false,
@@ -261,11 +263,18 @@ const sendIncomingCallPushNotification = async ({
 
   const typeLabel = callType === 'video' ? 'video call' : 'voice call';
   const senderLabel = callerName || 'TeleChat user';
+  const isGroup = Boolean(groupName);
   const title = missed
-    ? `Missed ${typeLabel} from ${senderLabel}`
+    ? isGroup
+      ? `Missed group ${typeLabel} in ${groupName}`
+      : `Missed ${typeLabel} from ${senderLabel}`
+    : isGroup
+    ? `Incoming group ${typeLabel} from ${senderLabel}`
     : `Incoming call from ${senderLabel}`;
   const body = missed
     ? 'Tap to view call history on TeleChat.'
+    : isGroup
+    ? `In "${groupName}" — tap to open TeleChat and join.`
     : `Incoming ${typeLabel} — tap to open TeleChat and answer.`;
 
   const payload = {
@@ -275,9 +284,12 @@ const sendIncomingCallPushNotification = async ({
     callId: String(callId),
     callerId: String(callerId),
     callerName: callerName || 'TeleChat user',
+    groupId: groupId ? String(groupId) : '',
     callType: callType === 'video' ? 'video' : 'audio',
     tag: `telechat-call-${callId}`,
-    url: `/chat?tab=calls&callFrom=${encodeURIComponent(String(callerId))}`,
+    url: isGroup
+      ? `/chat?tab=calls`
+      : `/chat?tab=calls&callFrom=${encodeURIComponent(String(callerId))}`,
   };
 
   await deliverPushToUser(calleeId, payload, { ttl: missed ? 300 : 30 });

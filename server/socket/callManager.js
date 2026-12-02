@@ -8,6 +8,7 @@ const { hydrateAvatarUrls } = require('../utils/s3Media');
 const { sendIncomingCallPushNotification } = require('../utils/webPush');
 const { createAndEmitNotification } = require('../utils/notificationHelpers');
 const { ERROR_CODES } = require('../utils/AppError');
+const callRegistry = require('./callRegistry');
 
 // Single authoritative server ring timeout: 20 seconds
 const RING_TIMEOUT_MS = 20000;
@@ -108,6 +109,8 @@ const clearCallLocks = (session) => {
   if (userActiveCall.get(session.calleeId) === session.callId) {
     userActiveCall.delete(session.calleeId);
   }
+  callRegistry.clearOneToOneBusy(session.callerId, session.callId);
+  callRegistry.clearOneToOneBusy(session.calleeId, session.callId);
 };
 
 const serializeCallDoc = (callDoc, callerSummary = null, calleeSummary = null) => ({
@@ -410,7 +413,11 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
       );
     }
 
-    if (userActiveCall.has(userId) || pendingCallSetupUsers.has(userId)) {
+    if (
+      userActiveCall.has(userId) ||
+      pendingCallSetupUsers.has(userId) ||
+      callRegistry.isUserBusyInAnyCall(userId)
+    ) {
       return emitCallError(
         socket,
         ack,
@@ -420,6 +427,7 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
     }
 
     pendingCallSetupUsers.add(userId);
+    callRegistry.setOneToOnePending(userId);
 
     try {
       // Server-enforced accepted contact & no-block check
@@ -444,7 +452,11 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
       );
 
       // Busy check (callee is already ringing or on a call) -> status: 'busy' immediately
-      if (userActiveCall.has(calleeId) || pendingCallSetupUsers.has(calleeId)) {
+      if (
+        userActiveCall.has(calleeId) ||
+        pendingCallSetupUsers.has(calleeId) ||
+        callRegistry.isUserBusyInAnyCall(calleeId)
+      ) {
         const now = new Date();
         const busyCall = await Call.create({
           caller: userId,
@@ -532,6 +544,8 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
       activeCalls.set(callId, session);
       userActiveCall.set(userId, callId);
       userActiveCall.set(calleeId, callId);
+      callRegistry.setOneToOneBusy(userId, callId);
+      callRegistry.setOneToOneBusy(calleeId, callId);
 
       // Server owns the single 20-second ring timeout
       session.ringTimer = setTimeout(async () => {
@@ -606,6 +620,7 @@ const registerCallHandlers = (io, socket, { isUserOnline }) => {
       );
     } finally {
       pendingCallSetupUsers.delete(userId);
+      callRegistry.clearOneToOnePending(userId);
     }
   });
 

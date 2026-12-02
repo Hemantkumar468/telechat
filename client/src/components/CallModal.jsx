@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useCall } from '../context/CallContext';
 import Avatar from './Avatar';
+import { getUserDisplayName } from '../utils/userDisplay';
 
 const formatCallDuration = (totalSeconds) => {
   const secs = Math.max(0, Number(totalSeconds) || 0);
@@ -11,6 +12,76 @@ const formatCallDuration = (totalSeconds) => {
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(rem)}` : `${pad(mins)}:${pad(rem)}`;
 };
 
+const GroupPeerTile = ({ peer, isVideoCall, registerGroupOutputElement }) => {
+  const mediaRef = useRef(null);
+  const peerUser = peer?.user || { _id: peer?.userId, name: 'Member' };
+  const displayName = getUserDisplayName(peerUser);
+
+  const hasLiveVideoTrack = Boolean(
+    isVideoCall &&
+      !peer.videoOff &&
+      peer.stream &&
+      peer.stream.getVideoTracks().some((t) => t.readyState === 'live')
+  );
+
+  useEffect(() => {
+    const el = mediaRef.current;
+    registerGroupOutputElement?.(peer.userId, el);
+    return () => registerGroupOutputElement?.(peer.userId, null);
+  }, [peer.userId, registerGroupOutputElement, isVideoCall]);
+
+  useEffect(() => {
+    const el = mediaRef.current;
+    if (!el) return;
+    el.srcObject = peer.stream || null;
+    if (peer.stream) {
+      el.play?.().catch(() => {});
+    }
+  }, [peer.stream, isVideoCall]);
+
+  return (
+    <div className={`call-group-tile ${hasLiveVideoTrack ? 'has-video' : 'audio-only'}`}>
+      {isVideoCall ? (
+        <video
+          ref={mediaRef}
+          autoPlay
+          playsInline
+          className={`call-group-tile-video ${hasLiveVideoTrack ? 'visible' : 'hidden'}`}
+        />
+      ) : (
+        <audio ref={mediaRef} autoPlay playsInline />
+      )}
+
+      {!hasLiveVideoTrack && (
+        <div className="call-group-tile-avatar">
+          <Avatar user={peerUser} size={74} />
+        </div>
+      )}
+
+      {peer.connectionState && peer.connectionState !== 'connected' && (
+        <div className="call-group-tile-connecting">
+          {peer.connectionState === 'reconnecting' ? 'Reconnecting...' : 'Connecting...'}
+        </div>
+      )}
+
+      <div className="call-group-tile-footer">
+        <span className="call-group-tile-name" title={displayName}>
+          {displayName}
+        </span>
+        {peer.audioMuted && (
+          <span className="call-group-tile-muted" aria-label={`${displayName} is muted`}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <line x1="1" y1="1" x2="23" y2="23" />
+              <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6" />
+              <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23" />
+            </svg>
+          </span>
+        )}
+      </div>
+    </div>
+  );
+};
+
 const CallModal = () => {
   const {
     callState,
@@ -18,6 +89,7 @@ const CallModal = () => {
     incomingCall,
     localStream,
     remoteStream,
+    groupPeers,
     isMuted,
     isCameraOff,
     facingMode,
@@ -33,6 +105,7 @@ const CallModal = () => {
     flipCamera,
     toggleSpeaker,
     registerOutputElements,
+    registerGroupOutputElement,
   } = useCall();
 
   const remoteVideoRef = useRef(null);
@@ -45,7 +118,10 @@ const CallModal = () => {
   const [pipPos, setPipPos] = useState(null);
 
   const isVisible = callState !== 'idle';
-  const partner = incomingCall?.caller || activeCall?.partner;
+  const isGroupCall = Boolean(incomingCall?.isGroup || activeCall?.isGroup);
+  const partner = isGroupCall
+    ? incomingCall?.group || activeCall?.group
+    : incomingCall?.caller || activeCall?.partner;
   const callType = incomingCall?.type || activeCall?.type || 'audio';
   const isVideoCall = callType === 'video';
   const isIncoming = callState === 'ringing' && Boolean(incomingCall);
@@ -149,21 +225,46 @@ const CallModal = () => {
       !partnerVideoOff
   );
 
+  const totalParticipants = isGroupCall
+    ? isIncoming
+      ? incomingCall?.participantCount || 1
+      : 1 + groupPeers.length
+    : 2;
+
   const statusText = (() => {
     if (isIncoming) {
+      if (isGroupCall) {
+        const callerName = incomingCall?.caller
+          ? getUserDisplayName(incomingCall.caller)
+          : 'Someone';
+        return `${callerName} started a group ${isVideoCall ? 'video' : 'voice'} call`;
+      }
       return isVideoCall ? 'Incoming video call...' : 'Incoming voice call...';
     }
-    if (callState === 'calling') return 'Calling...';
-    if (callState === 'ringing') return 'Ringing...';
+    if (callState === 'calling') return isGroupCall ? 'Calling group...' : 'Calling...';
+    if (callState === 'ringing') return isGroupCall ? 'Ringing group...' : 'Ringing...';
     if (callState === 'connecting') return 'Connecting...';
     if (callState === 'reconnecting') return 'Reconnecting...';
-    if (callState === 'connected') return formatCallDuration(elapsedSeconds);
+    if (callState === 'connected') {
+      const durationStr = formatCallDuration(elapsedSeconds);
+      return isGroupCall ? `${durationStr} · ${totalParticipants} in call` : durationStr;
+    }
     return '';
   })();
 
   const isCallerWaiting = !isIncoming && (callState === 'calling' || callState === 'ringing');
   const showUnavailableHint =
-    !isIncoming && callState === 'calling' && activeCall?.callId && activeCall?.calleeOnline === false;
+    !isGroupCall &&
+    !isIncoming &&
+    callState === 'calling' &&
+    activeCall?.callId &&
+    activeCall?.calleeOnline === false;
+  const groupWaitingMessage =
+    isGroupCall && !isIncoming && groupPeers.length === 0
+      ? activeCall?.ringingMemberCount === 0
+        ? 'Waiting for group members to join...'
+        : 'Ringing group members...'
+      : '';
 
   const pipStyle = pipPos
     ? { left: `${pipPos.x}px`, top: `${pipPos.y}px`, right: 'auto', bottom: 'auto' }
@@ -171,16 +272,18 @@ const CallModal = () => {
 
   return (
     <div
-      className="call-overlay"
+      className={`call-overlay ${isGroupCall ? 'is-group-call' : ''}`}
       role="dialog"
       aria-modal="true"
-      aria-label={`${isVideoCall ? 'Video' : 'Voice'} call with ${partner.name}`}
+      aria-label={`${isGroupCall ? 'Group ' : ''}${isVideoCall ? 'Video' : 'Voice'} call with ${
+        partner.name || 'Group'
+      }`}
     >
       {/* Hidden audio output element used for 1-to-1 voice calls */}
-      {!isVideoCall && <audio ref={remoteAudioRef} autoPlay playsInline />}
+      {!isGroupCall && !isVideoCall && <audio ref={remoteAudioRef} autoPlay playsInline />}
 
-      {/* Full-screen remote video stage (video calls) */}
-      {isVideoCall && (
+      {/* Full-screen remote video stage (1-to-1 video calls) */}
+      {!isGroupCall && isVideoCall && (
         <video
           ref={remoteVideoRef}
           autoPlay
@@ -192,9 +295,9 @@ const CallModal = () => {
       {/* Subtle dark gradient scrim so top header & controls remain legible over bright video */}
       <div className="call-stage-scrim" aria-hidden="true" />
 
-      {/* Top partner banner + Reconnecting / timer badge */}
+      {/* Top partner / group banner + Reconnecting / timer badge */}
       <div className="call-top-bar">
-        <div className="call-partner-heading">{partner.name}</div>
+        <div className="call-partner-heading">{partner.name || 'Group'}</div>
         {callState === 'reconnecting' ? (
           <div className="call-reconnecting-pill" role="status" aria-live="polite">
             <span className="call-reconnecting-dot" aria-hidden="true" />
@@ -205,19 +308,50 @@ const CallModal = () => {
         )}
       </div>
 
-      {/* Centered avatar & pulse when voice call, ringing, connecting, or remote video is paused */}
-      {(!isVideoCall || !hasRemoteVideoTrack) && (
+      {/* Group multi-participant grid (active once 1+ remote peers join) */}
+      {isGroupCall && !isIncoming && groupPeers.length > 0 && (
+        <div
+          className={`call-group-grid count-${Math.min(groupPeers.length, 8)}`}
+          role="region"
+          aria-label="Call participants"
+        >
+          {groupPeers.map((peer) => (
+            <GroupPeerTile
+              key={peer.userId}
+              peer={peer}
+              isVideoCall={isVideoCall}
+              registerGroupOutputElement={registerGroupOutputElement}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* Centered avatar & pulse when incoming, waiting for group joiners, or 1-to-1 voice/no-video */}
+      {((isGroupCall && (isIncoming || groupPeers.length === 0)) ||
+        (!isGroupCall && (!isVideoCall || !hasRemoteVideoTrack))) && (
         <div className="call-center-stage">
-          <div className={`call-avatar-halo ${callState === 'ringing' || callState === 'calling' ? 'pulsing' : ''}`}>
+          <div
+            className={`call-avatar-halo ${
+              callState === 'ringing' || callState === 'calling' ? 'pulsing' : ''
+            }`}
+          >
             <Avatar user={partner} size={112} />
           </div>
+          {isGroupCall && isIncoming && incomingCall?.caller && (
+            <div className="call-remote-badge">
+              Invited by {getUserDisplayName(incomingCall.caller)}
+            </div>
+          )}
+          {groupWaitingMessage && (
+            <div className="call-remote-badge">{groupWaitingMessage}</div>
+          )}
           {showUnavailableHint && (
             <div className="call-remote-badge">Unavailable right now · Calling...</div>
           )}
-          {partnerAudioMuted && callState === 'connected' && (
+          {!isGroupCall && partnerAudioMuted && callState === 'connected' && (
             <div className="call-remote-badge">Microphone muted</div>
           )}
-          {isVideoCall && partnerVideoOff && callState === 'connected' && (
+          {!isGroupCall && isVideoCall && partnerVideoOff && callState === 'connected' && (
             <div className="call-remote-badge">Camera is off</div>
           )}
         </div>

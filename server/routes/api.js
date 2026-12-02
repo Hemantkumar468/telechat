@@ -1800,7 +1800,7 @@ router.get(
 );
 
 // @route   GET /api/calls
-// @desc    Returns paginated 1-to-1 voice & video call history (incoming, outgoing, missed)
+// @desc    Returns paginated 1-to-1 and group voice & video call history (incoming, outgoing, missed)
 router.get(
   '/calls',
   asyncHandler(async (req, res) => {
@@ -1813,11 +1813,26 @@ router.get(
 
     let query = { participants: myId };
     if (filter === 'incoming') {
-      query = { callee: myId };
+      query = {
+        $or: [
+          { callee: myId },
+          { group: { $ne: null }, participants: myId, caller: { $ne: myId } },
+        ],
+      };
     } else if (filter === 'outgoing') {
       query = { caller: myId };
     } else if (filter === 'missed') {
-      query = { callee: myId, status: { $in: ['missed', 'busy'] } };
+      query = {
+        $or: [
+          { callee: myId, status: { $in: ['missed', 'busy'] } },
+          {
+            group: { $ne: null },
+            participants: myId,
+            caller: { $ne: myId },
+            status: 'missed',
+          },
+        ],
+      };
     }
 
     const [rawCalls, total, blockedIds, contactSet] = await Promise.all([
@@ -1827,6 +1842,7 @@ router.get(
         .limit(limit)
         .populate('caller', '-__v')
         .populate('callee', '-__v')
+        .populate('group', 'name avatar avatarKey members settings')
         .lean(),
       Call.countDocuments(query),
       getBlockedUserIdsFor(myIdStr),
@@ -1839,16 +1855,89 @@ router.get(
     const hydratedTargets = [];
     const calls = rawCalls
       .filter((callDoc) => {
+        if (callDoc.group) return true;
         const callerIdStr = callDoc.caller?._id?.toString() || callDoc.caller?.toString() || '';
         const calleeIdStr = callDoc.callee?._id?.toString() || callDoc.callee?.toString() || '';
         const partnerIdStr = callerIdStr === myIdStr ? calleeIdStr : callerIdStr;
-        // Respect block rules completely in Calls history
+        // Respect block rules completely in 1-to-1 Calls history
         return !partnerIdStr || !blockedSet.has(partnerIdStr);
       })
       .map((callDoc) => {
         const callerIdStr = callDoc.caller?._id?.toString() || callDoc.caller?.toString() || '';
         const calleeIdStr = callDoc.callee?._id?.toString() || callDoc.callee?.toString() || '';
         const isOutgoing = callerIdStr === myIdStr;
+
+        // Normalize legacy status strings seamlessly
+        const rawStatus = callDoc.status;
+        const normalizedStatus =
+          rawStatus === 'completed'
+            ? 'answered'
+            : rawStatus === 'rejected'
+            ? 'declined'
+            : rawStatus;
+
+        if (callDoc.group) {
+          const groupObj =
+            typeof callDoc.group === 'object' && callDoc.group._id ? callDoc.group : null;
+          const groupIdStr = groupObj?._id?.toString() || callDoc.group?.toString() || '';
+          const groupMembers = Array.isArray(groupObj?.members) ? groupObj.members : [];
+          const isStillMember = Boolean(
+            groupObj &&
+              groupMembers.some((m) => (m.user?._id || m.user)?.toString() === myIdStr)
+          );
+
+          const groupSummary = groupObj
+            ? {
+                _id: groupIdStr,
+                name: groupObj.name || 'Group',
+                avatar: groupObj.avatar || '',
+                avatarUrl: '',
+                isGroup: true,
+                memberCount: groupMembers.length,
+              }
+            : {
+                _id: groupIdStr,
+                name: 'Deleted Group',
+                avatar: '',
+                avatarUrl: '',
+                isGroup: true,
+                memberCount: 0,
+              };
+
+          hydratedTargets.push(groupSummary);
+
+          const callerDoc =
+            callDoc.caller && typeof callDoc.caller === 'object' ? callDoc.caller : null;
+          const callerName = callerDoc
+            ? formatUserForViewer(callerDoc, {
+                isContact: callerIdStr === myIdStr || contactSet.has(callerIdStr),
+                isBlocked: blockedSet.has(callerIdStr),
+                viewerPrivacy,
+              }).name
+            : '';
+
+          return {
+            _id: callDoc._id.toString(),
+            callId: callDoc._id.toString(),
+            isGroup: true,
+            groupId: groupIdStr,
+            group: groupSummary,
+            callerId: callerIdStr,
+            callerName,
+            calleeId: '',
+            direction: isOutgoing ? 'outgoing' : 'incoming',
+            type: callDoc.type,
+            status: normalizedStatus,
+            endReason: callDoc.endReason || '',
+            startedAt: callDoc.startedAt,
+            answeredAt: callDoc.answeredAt || null,
+            endedAt: callDoc.endedAt || null,
+            duration: callDoc.duration || 0,
+            canCallBack: Boolean(groupObj && isStillMember && groupMembers.length >= 2),
+            partner: groupSummary,
+          };
+        }
+
         const partnerDoc = isOutgoing ? callDoc.callee : callDoc.caller;
         const partnerIdStr = partnerDoc?._id?.toString() || (isOutgoing ? calleeIdStr : callerIdStr);
 
@@ -1867,18 +1956,10 @@ router.get(
           hydratedTargets.push(partner);
         }
 
-        // Normalize legacy status strings seamlessly
-        const rawStatus = callDoc.status;
-        const normalizedStatus =
-          rawStatus === 'completed'
-            ? 'answered'
-            : rawStatus === 'rejected'
-            ? 'declined'
-            : rawStatus;
-
         return {
           _id: callDoc._id.toString(),
           callId: callDoc._id.toString(),
+          isGroup: false,
           callerId: callerIdStr,
           calleeId: calleeIdStr,
           direction: isOutgoing ? 'outgoing' : 'incoming',

@@ -1433,9 +1433,13 @@ const ChatPage = () => {
   };
 
   const handleSelectGroup = (targetGroup) => {
+    if (!targetGroup?._id) return;
+    const resolvedGroup = Array.isArray(targetGroup.members)
+      ? targetGroup
+      : groups.find((g) => g._id === targetGroup._id) || targetGroup;
     setSelectedUser(null);
     setSelectedChannel(null);
-    setSelectedGroup(targetGroup);
+    setSelectedGroup(resolvedGroup);
     setBlurredUnreadCount(0);
     setUnreadCounts((prev) => {
       if (!prev[targetGroup._id]) return prev;

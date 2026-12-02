@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const Group = require('../models/Group');
 const User = require('../models/User');
 const Message = require('../models/Message');
+const Call = require('../models/Call');
 const { deleteObjectFromS3 } = require('../config/s3');
 const { assertCanChat, getBlockedUserIdsFor } = require('./relationship');
 const {
@@ -436,14 +437,28 @@ const resolveValidNewMembers = async (
  * Persists a group system message in MongoDB and broadcasts privacy-filtered sender
  * payloads per member.
  */
-const createSystemMessageAndEmit = async (io, groupId, actorUserId, text) => {
-  const sysMsg = await Message.create({
+const createSystemMessageAndEmit = async (
+  io,
+  groupId,
+  actorUserId,
+  text,
+  options = {}
+) => {
+  const messagePayload = {
     sender: actorUserId,
     group: groupId,
     type: 'system',
     text,
-    seen: false,
-  });
+    seen: Boolean(options?.seen),
+  };
+  if (options?.callMeta) {
+    messagePayload.callMeta = options.callMeta;
+  }
+  if (options?.createdAt) {
+    messagePayload.createdAt = options.createdAt;
+  }
+
+  const sysMsg = await Message.create(messagePayload);
 
   await sysMsg.populate(
     'sender',
@@ -503,6 +518,13 @@ const permanentlyDeleteGroupResources = async ({
   const groupIdStr = group._id.toString();
   const roomName = getGroupRoomName(group._id);
 
+  try {
+    const { endGroupCallForDeletedGroup } = require('../socket/groupCallManager');
+    await endGroupCallForDeletedGroup(io, groupIdStr);
+  } catch (err) {
+    console.error('Failed to end group call on delete:', err?.message);
+  }
+
   const mediaMessages = await Message.find({
     group: group._id,
     'file.key': { $exists: true, $ne: '' },
@@ -524,6 +546,7 @@ const permanentlyDeleteGroupResources = async ({
   await Promise.all([
     Group.deleteOne({ _id: group._id }),
     Message.deleteMany({ group: group._id }),
+    Call.deleteMany({ group: group._id }),
     typeof User.updateMany === 'function'
       ? User.updateMany(
           { 'mutedGroups.group': group._id },

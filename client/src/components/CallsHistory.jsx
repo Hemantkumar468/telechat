@@ -18,9 +18,9 @@ const FILTER_OPTIONS = [
   { id: 'outgoing', label: 'Outgoing' },
 ];
 
-const CallsHistory = ({ onOpenChat }) => {
+const CallsHistory = ({ onOpenChat, onOpenGroup }) => {
   const { user } = useAuth();
-  const { startCall, callState, callHistoryRevision } = useCall();
+  const { startCall, startGroupCall, callState, callHistoryRevision } = useCall();
   const { showToast } = useToast();
 
   const [filter, setFilter] = useState('all');
@@ -153,7 +153,9 @@ const CallsHistory = ({ onOpenChat }) => {
               <div className="calls-date-group-header">{group.label}</div>
 
               {group.items.map((call) => {
-                const partner = call.partner || { name: 'TeleChat User' };
+                const isGroupCall = Boolean(call.isGroup || call.group?._id);
+                const targetObj = isGroupCall ? call.group : call.partner;
+                const partner = targetObj || { name: isGroupCall ? 'Group' : 'TeleChat User' };
                 const view = resolveCallLogViewModel(
                   {
                     callId: call.callId || call._id,
@@ -177,7 +179,14 @@ const CallsHistory = ({ onOpenChat }) => {
                     <button
                       type="button"
                       className="call-history-main"
-                      onClick={() => call.canCallBack && onOpenChat?.(partner)}
+                      onClick={() => {
+                        if (!call.canCallBack) return;
+                        if (isGroupCall) {
+                          onOpenGroup?.(partner);
+                        } else {
+                          onOpenChat?.(partner);
+                        }
+                      }}
                       disabled={!call.canCallBack}
                     >
                       <Avatar user={partner} size={44} />
@@ -189,7 +198,7 @@ const CallsHistory = ({ onOpenChat }) => {
                         <div className={`call-history-meta tone-${view.tone}`}>
                           <CallDirectionArrow direction={view.direction} size={13} />
                           <CallTypeIcon type={view.type} size={13} />
-                          <span>{view.text}</span>
+                          <span>{isGroupCall ? `Group · ${view.text}` : view.text}</span>
                         </div>
                       </div>
                     </button>
@@ -203,13 +212,19 @@ const CallsHistory = ({ onOpenChat }) => {
                         type="button"
                         className="call-log-callback-btn"
                         disabled={!call.canCallBack || callState !== 'idle'}
-                        onClick={() => startCall(partner, view.type)}
+                        onClick={() =>
+                          isGroupCall
+                            ? startGroupCall(partner, view.type)
+                            : startCall(partner, view.type)
+                        }
                         aria-label="Call back"
                         title={
                           call.canCallBack
                             ? view.type === 'video'
                               ? `Video call ${partner.name}`
                               : `Voice call ${partner.name}`
+                            : isGroupCall
+                            ? 'Group calls require active membership'
                             : 'Calls only work with accepted contacts'
                         }
                       >

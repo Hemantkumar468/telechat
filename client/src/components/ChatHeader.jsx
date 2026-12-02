@@ -21,9 +21,10 @@ const ChatHeader = ({
   onOpenProfile,
   profileTriggerRef,
 }) => {
-  const { startCall, callState } = useCall();
+  const { startCall, startGroupCall, callState } = useCall();
   const { isConnected } = useSocket();
   const callBusyOrOffline = !isConnected || callState !== 'idle';
+  const targetDisplayName = getUserDisplayName(activeTarget, isGroup ? 'group' : 'Unknown user');
 
   const statusText = !chatAllowed
     ? 'unavailable'
@@ -95,16 +96,18 @@ const ChatHeader = ({
         </div>
       </button>
 
-      {/* Call controls and overflow menu for 1-to-1 accepted chats */}
-      {!isGroup && chatAllowed && (
+      {/* Call controls (1-to-1 and Group chats) + Block menu (1-to-1 only) */}
+      {chatAllowed && (
         <div className="chat-header-actions">
           <button
             type="button"
             className="icon-btn"
             disabled={callBusyOrOffline}
-            onClick={() => startCall(activeTarget, 'audio')}
-            aria-label={`Voice call ${activeTarget.name}`}
-            title={!isConnected ? 'Reconnecting...' : 'Voice call'}
+            onClick={() =>
+              isGroup ? startGroupCall(activeTarget, 'audio') : startCall(activeTarget, 'audio')
+            }
+            aria-label={`Voice call ${targetDisplayName}`}
+            title={!isConnected ? 'Reconnecting...' : isGroup ? 'Group voice call' : 'Voice call'}
           >
             <svg
               width="20"
@@ -125,9 +128,11 @@ const ChatHeader = ({
             type="button"
             className="icon-btn"
             disabled={callBusyOrOffline}
-            onClick={() => startCall(activeTarget, 'video')}
-            aria-label={`Video call ${activeTarget.name}`}
-            title={!isConnected ? 'Reconnecting...' : 'Video call'}
+            onClick={() =>
+              isGroup ? startGroupCall(activeTarget, 'video') : startCall(activeTarget, 'video')
+            }
+            aria-label={`Video call ${targetDisplayName}`}
+            title={!isConnected ? 'Reconnecting...' : isGroup ? 'Group video call' : 'Video call'}
           >
             <svg
               width="20"
@@ -145,34 +150,36 @@ const ChatHeader = ({
             </svg>
           </button>
 
-          <div className="chat-header-menu-wrap" ref={menuRef}>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={onToggleMenu}
-              aria-label="Chat options"
-              aria-expanded={menuOpen}
-            >
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <circle cx="12" cy="5" r="2" />
-                <circle cx="12" cy="12" r="2" />
-                <circle cx="12" cy="19" r="2" />
-              </svg>
-            </button>
+          {!isGroup && (
+            <div className="chat-header-menu-wrap" ref={menuRef}>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={onToggleMenu}
+                aria-label="Chat options"
+                aria-expanded={menuOpen}
+              >
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <circle cx="12" cy="5" r="2" />
+                  <circle cx="12" cy="12" r="2" />
+                  <circle cx="12" cy="19" r="2" />
+                </svg>
+              </button>
 
-            {menuOpen && (
-              <div className="chat-menu-dropdown" role="menu">
-                <button
-                  type="button"
-                  className="chat-menu-item danger"
-                  role="menuitem"
-                  onClick={onBlockClick}
-                >
-                  Block user
-                </button>
-              </div>
-            )}
-          </div>
+              {menuOpen && (
+                <div className="chat-menu-dropdown" role="menu">
+                  <button
+                    type="button"
+                    className="chat-menu-item danger"
+                    role="menuitem"
+                    onClick={onBlockClick}
+                  >
+                    Block user
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </header>

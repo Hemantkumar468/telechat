@@ -34,6 +34,10 @@ const {
   registerCallHandlers,
   handleSocketDisconnect,
 } = require('./callManager');
+const {
+  registerGroupCallHandlers,
+  handleGroupCallSocketDisconnect,
+} = require('./groupCallManager');
 
 // Tracks active socket connections per userId: Map<string, Set<string>>
 // Using a Set handles multiple open browser tabs per user accurately.
@@ -248,8 +252,9 @@ const initializeSocket = (io) => {
       syncUserPresence(io, userId);
     }
 
-    // Register 1-to-1 WebRTC voice/video call signaling handlers
+    // Register 1-to-1 and group WebRTC voice/video call signaling handlers
     registerCallHandlers(io, socket, { isUserOnline });
+    registerGroupCallHandlers(io, socket, { isUserOnline });
 
     // 3. Real-time 1-to-1 messaging ("message:send" -> save to DB -> "message:receive")
     socket.on('message:send', async (payload, callback) => {
@@ -723,6 +728,9 @@ const initializeSocket = (io) => {
 
       handleSocketDisconnect(io, socket, { isUserOnline }).catch((err) => {
         console.error('Call disconnect cleanup error:', err.message);
+      });
+      handleGroupCallSocketDisconnect(io, socket, { isUserOnline }).catch((err) => {
+        console.error('Group call disconnect cleanup error:', err.message);
       });
     });
   });

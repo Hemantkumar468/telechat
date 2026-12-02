@@ -86,7 +86,15 @@ const ChatWindow = ({
   const { user } = useAuth();
   const { socket, isConnected, onlineUserIds } = useSocket();
   const { toast } = useToast();
-  const { startCall, callState } = useCall();
+  const {
+    startCall,
+    startGroupCall,
+    joinGroupCall,
+    checkActiveGroupCall,
+    activeGroupCalls,
+    callState,
+    activeCall,
+  } = useCall();
 
   const isGroup = Boolean(selectedGroup?._id);
   const activeChatId = isGroup ? selectedGroup._id : selectedUser?._id;
@@ -340,6 +348,12 @@ const ChatWindow = ({
   useEffect(() => {
     activeChatIdRef.current = activeChatId || null;
   }, [activeChatId]);
+
+  useEffect(() => {
+    if (isGroup && chatAllowed && isConnected && activeChatId) {
+      checkActiveGroupCall(activeChatId);
+    }
+  }, [isGroup, chatAllowed, isConnected, activeChatId, checkActiveGroupCall]);
 
   const scrollToBottom = useCallback((behavior = 'auto') => {
     requestAnimationFrame(() => {
@@ -1889,6 +1903,12 @@ const ChatWindow = ({
   const mentionsMeFilter = (msg) =>
     Boolean((msg.mentions || []).some((m) => m?._id === user?._id));
 
+  const ongoingGroupCall = isGroup ? activeGroupCalls.get(activeChatId) : null;
+  const showJoinGroupCallBanner = Boolean(
+    ongoingGroupCall &&
+      (!activeCall?.isGroup || String(activeCall.groupId || '') !== String(activeChatId || ''))
+  );
+
   return (
     <main className="chat-window">
       {/* Chat header */}
@@ -1915,6 +1935,32 @@ const ChatWindow = ({
           }
         }}
       />
+
+      {/* Active ongoing group call banner (tap Join to enter mid-call) */}
+      {showJoinGroupCallBanner && (
+        <div className="group-call-banner" role="region" aria-label="Ongoing group call">
+          <div className="group-call-banner-info">
+            <span className="group-call-live-dot" aria-hidden="true" />
+            <div className="group-call-banner-text">
+              <strong>
+                {ongoingGroupCall.type === 'video' ? 'Video call' : 'Voice call'} in progress
+              </strong>
+              <span>
+                {ongoingGroupCall.participantCount || 1}{' '}
+                {(ongoingGroupCall.participantCount || 1) === 1 ? 'person' : 'people'} in call
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="group-call-join-btn"
+            disabled={!isConnected || callState !== 'idle'}
+            onClick={() => joinGroupCall(ongoingGroupCall)}
+          >
+            Join
+          </button>
+        </div>
+      )}
 
       {/* Multi-select delete toolbar */}
       {selectionMode && (
@@ -2044,9 +2090,13 @@ const ChatWindow = ({
                     <CallLogBubble
                       message={msg}
                       viewerId={user._id}
-                      canCallBack={!isGroup && chatAllowed}
+                      canCallBack={chatAllowed}
                       callBackDisabled={!isConnected || callState !== 'idle'}
-                      onCallBack={(callType) => startCall(selectedUser, callType)}
+                      onCallBack={(callType) =>
+                        isGroup
+                          ? startGroupCall(selectedGroup, callType)
+                          : startCall(selectedUser, callType)
+                      }
                     />
                   ) : (
                     <div className="date-divider">{msg.text}</div>

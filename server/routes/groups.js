@@ -42,6 +42,7 @@ const {
   getAcceptedContactIdSet,
 } = require('../utils/privacy');
 const { hydrateMessagesList } = require('../utils/s3Media');
+const { evictMemberFromGroupCall } = require('../socket/groupCallManager');
 const { AppError, ERROR_CODES, defaultCodeForStatus } = require('../utils/AppError');
 
 const router = express.Router();
@@ -1408,6 +1409,7 @@ router.delete(
         [userId]
       );
       await io.in(userId).socketsLeave(roomName);
+      await evictMemberFromGroupCall(io, id, userId, 'removed');
     }
 
     res.status(200).json({
@@ -1528,6 +1530,7 @@ router.post(
         [myId]
       );
       await io.in(myId).socketsLeave(roomName);
+      await evictMemberFromGroupCall(io, id, myId, 'left');
 
       if (promotedAdminId) {
         await emitSanitizedGroupEvent(io, rawGroup, 'group:updated', (g) => ({
