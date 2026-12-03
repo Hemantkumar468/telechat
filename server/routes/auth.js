@@ -7,7 +7,9 @@ const router = express.Router();
 const getClientUrl = () =>
   (process.env.CLIENT_URL || 'http://localhost:5173').replace(/\/+$/, '');
 
-// Allow only safe internal invite redirect paths after Google OAuth (never open redirects)
+// Allow only safe internal share / deep-link redirect paths after Google OAuth (never open redirects)
+const ALLOWED_CHAT_PARAMS = new Set(['channel', 'group', 'user', 'tab', 'callFrom']);
+
 const sanitizePostLoginPath = (rawNext) => {
   if (typeof rawNext !== 'string') return '';
   const trimmed = rawNext.trim();
@@ -17,10 +19,31 @@ const sanitizePostLoginPath = (rawNext) => {
   if (/^\/(?:join|channel\/join)\/[A-Za-z0-9_-]{16,64}$/.test(trimmed)) {
     return trimmed;
   }
-  if (/^\/chat\?channel=[a-zA-Z0-9_-]{3,40}$/.test(trimmed)) {
+  if (trimmed === '/profile' || trimmed === '/blocked') {
     return trimmed;
   }
-  return '';
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed, 'http://localhost');
+  } catch {
+    return '';
+  }
+
+  if (parsed.origin !== 'http://localhost' || parsed.pathname !== '/chat') {
+    return '';
+  }
+
+  const cleanParams = new URLSearchParams();
+  for (const [key, value] of parsed.searchParams.entries()) {
+    if (!ALLOWED_CHAT_PARAMS.has(key)) continue;
+    const val = String(value || '').trim();
+    if (!val || !/^[a-zA-Z0-9_-]{1,64}$/.test(val)) continue;
+    cleanParams.set(key, val);
+  }
+
+  const query = cleanParams.toString();
+  return query ? `/chat?${query}` : '/chat';
 };
 
 /**
@@ -124,3 +147,4 @@ router.post('/logout', (req, res) => {
 
 module.exports = router;
 module.exports.getTokenCookieOptions = getTokenCookieOptions;
+module.exports.sanitizePostLoginPath = sanitizePostLoginPath;

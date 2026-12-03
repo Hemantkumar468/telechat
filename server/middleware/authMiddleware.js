@@ -43,7 +43,9 @@ const verifyTokenAndGetUser = async (token, { expectedPurpose = null } = {}) => 
     );
   }
 
-  const user = await User.findById(decoded.id).select('-__v');
+  const userQuery = User.findById(decoded.id).select('-__v');
+  const user =
+    typeof userQuery?.lean === 'function' ? await userQuery.lean() : await userQuery;
   if (!user) {
     throw new AppError(
       'Your session has ended. Please sign in again.',

@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import Logo from '../components/Logo';
 import { FRIENDLY_MESSAGES, getFriendlyLoginError } from '../utils/errorMessages';
+import { copyTextWithFallback } from '../utils/shareLink';
 
 const WAKEUP_MAX_WAIT_MS = 60000;
 const WAKEUP_RETRY_DELAY_MS = 3000;
@@ -18,16 +19,38 @@ export const detectInAppBrowser = (userAgent) => {
   return /WhatsApp|Instagram|FBAN|FBAV|FB_IAB|FBIOS|FB4A|Telegram/i.test(ua);
 };
 
+const ALLOWED_CHAT_PARAMS = new Set(['channel', 'group', 'user', 'tab', 'callFrom']);
+
 const sanitizeJoinNextPath = (rawNext) => {
   if (typeof rawNext !== 'string') return '';
   const trimmed = rawNext.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) {
+    return '';
+  }
   if (/^\/(?:join|channel\/join)\/[A-Za-z0-9_-]{16,64}$/.test(trimmed)) {
     return trimmed;
   }
-  if (/^\/chat\?channel=[a-zA-Z0-9_-]{3,40}$/.test(trimmed)) {
+  if (trimmed === '/profile' || trimmed === '/blocked') {
     return trimmed;
   }
-  return '';
+
+  try {
+    const parsed = new URL(trimmed, 'http://localhost');
+    if (parsed.origin !== 'http://localhost' || parsed.pathname !== '/chat') {
+      return '';
+    }
+    const cleanParams = new URLSearchParams();
+    for (const [key, value] of parsed.searchParams.entries()) {
+      if (!ALLOWED_CHAT_PARAMS.has(key)) continue;
+      const val = String(value || '').trim();
+      if (!val || !/^[a-zA-Z0-9_-]{1,64}$/.test(val)) continue;
+      cleanParams.set(key, val);
+    }
+    const qs = cleanParams.toString();
+    return qs ? `/chat?${qs}` : '/chat';
+  } catch {
+    return '';
+  }
 };
 
 const Login = () => {
@@ -183,12 +206,13 @@ const Login = () => {
   const handleCopyLoginLink = useCallback(async () => {
     const loginUrl =
       typeof window !== 'undefined' ? `${window.location.origin}/login` : '/login';
-    try {
-      await navigator.clipboard.writeText(loginUrl);
+    const result = await copyTextWithFallback(loginUrl);
+    if (result.ok) {
       setCopiedLink(true);
       toast.success('Link copied.');
-    } catch {
+    } else {
       setCopiedLink(false);
+      toast.error('Could not copy automatically. Copy the page link from the address bar.');
     }
   }, [toast]);
 

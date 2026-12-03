@@ -1,15 +1,29 @@
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
+import { getProfileShareUrl, shareOrCopyLink } from '../utils/shareLink';
 import Avatar from '../components/Avatar';
 
 const Profile = () => {
   const { user, logout } = useAuth();
+  const { showToast } = useToast();
   const navigate = useNavigate();
 
   const handleLogout = async () => {
     await logout();
     navigate('/login', { replace: true });
+  };
+
+  const handleShareProfile = () => {
+    if (!user?._id) return;
+    shareOrCopyLink({
+      url: getProfileShareUrl(user._id),
+      title: user.name ? `${user.name} on TeleChat` : 'My TeleChat Profile',
+      text: 'Connect with me on TeleChat:',
+      onToast: showToast,
+      copiedMessage: 'Link copied.',
+    });
   };
 
   return (
@@ -49,6 +63,15 @@ const Profile = () => {
           >
             Back to Chats
           </button>
+          {user?._id && (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={handleShareProfile}
+            >
+              Share profile
+            </button>
+          )}
           <button
             type="button"
             className="btn-secondary"

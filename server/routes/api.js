@@ -150,6 +150,7 @@ router.get(
   optionalProtect,
   asyncHandler(async (req, res) => {
     const preview = await buildInvitePreview(req.params.token, req.user?._id || null);
+    res.set('Cache-Control', req.user ? 'private, no-store' : 'public, max-age=30');
     res.status(200).json({
       success: true,
       invite: preview,
@@ -218,6 +219,12 @@ router.get(
     const myId = req.user._id.toString();
     const searchQuery =
       typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(
+      50,
+      Math.max(1, Number.parseInt(req.query.limit, 10) || 25)
+    );
+    const skip = (page - 1) * limit;
 
     // Exclude myself, users I blocked, and users who blocked me
     const blockedIds = await getBlockedUserIdsFor(req.user._id);
@@ -237,13 +244,28 @@ router.get(
       ];
     }
 
-    const users = await User.find(filter)
-      .select('name username bio email avatar avatarKey lastSeen settings createdAt')
-      .sort({ name: 1 })
-      .lean();
+    const [total, users] = await Promise.all([
+      User.countDocuments(filter),
+      User.find(filter)
+        .select('name username bio email avatar avatarKey lastSeen settings createdAt')
+        .sort({ name: 1, _id: 1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+    ]);
 
     if (users.length === 0) {
-      return res.status(200).json({ success: true, users: [] });
+      return res.status(200).json({
+        success: true,
+        users: [],
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.ceil(total / limit) || 1,
+          hasMore: false,
+        },
+      });
     }
 
     const userIds = users.map((u) => u._id);
@@ -252,7 +274,9 @@ router.get(
         { requester: req.user._id, recipient: { $in: userIds } },
         { recipient: req.user._id, requester: { $in: userIds } },
       ],
-    }).lean();
+    })
+      .select('requester recipient status')
+      .lean();
 
     const connectionByPartner = new Map();
     connections.forEach((conn) => {
@@ -298,9 +322,17 @@ router.get(
 
     await hydrateAvatarUrls(enrichedUsers);
 
+    const totalPages = Math.ceil(total / limit) || 1;
     res.status(200).json({
       success: true,
       users: enrichedUsers,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasMore: skip + enrichedUsers.length < total,
+      },
     });
   })
 );
@@ -1219,7 +1251,7 @@ router.get(
 
     // Fetch newest messages first for pagination (page=1 gives the latest messages),
     // then reverse so the frontend receives them in chronological (oldest -> newest) order.
-    const [totalMessages, messagesDesc, contactSet, blockedIds] = await Promise.all([
+    const [totalMessages, messagesDesc] = await Promise.all([
       Message.countDocuments(filter),
       Message.find(filter)
         .sort({ createdAt: -1, _id: -1 })
@@ -1231,14 +1263,13 @@ router.get(
           populate: { path: 'sender', select: USER_POPULATE_FIELDS },
         })
         .lean(),
-      getAcceptedContactIdSet(req.user._id),
-      getBlockedUserIdsFor(req.user._id),
     ]);
 
     const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+    // assertCanChat already verified userId is an accepted, non-blocked contact.
     const formattedMessages = await formatMessagesForViewer(messagesDesc.reverse(), req.user._id, {
-      contactSet,
-      blockedSet: new Set(blockedIds),
+      contactSet: new Set([userId.toString()]),
+      blockedSet: new Set(),
       viewerPrivacy,
     });
 
@@ -2003,6 +2034,7 @@ router.get(
   asyncHandler(async (req, res) => {
     const config = getVapidConfig();
     const enabled = isWebPushConfigured();
+    res.set('Cache-Control', 'public, max-age=3600');
     res.status(200).json({
       success: true,
       enabled,

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../utils/api';
 import { getFriendlyErrorMessage } from '../utils/errorMessages';
-import { validateClientMediaSelection } from '../utils/media';
+import { compressImageFile, validateClientMediaSelection } from '../utils/media';
 import {
   MAX_CHANNEL_DESCRIPTION,
   MAX_CHANNEL_NAME,
@@ -86,16 +86,18 @@ const ChannelCreateModal = ({
 
   if (!isOpen) return null;
 
-  const handlePhotoChange = (e) => {
-    const file = e.target.files?.[0];
+  const handlePhotoChange = async (e) => {
+    const rawFile = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
+    if (!rawFile) return;
 
-    const err = validateClientMediaSelection(file, 'image');
+    const err = validateClientMediaSelection(rawFile, 'image');
     if (err) {
       onToast(err, { type: 'error' });
       return;
     }
+
+    const { file } = await compressImageFile(rawFile, 960, 0.84);
     if (file.size > MAX_PHOTO_BYTES) {
       onToast('Channel photo must be 5 MB or less.', { type: 'error' });
       return;

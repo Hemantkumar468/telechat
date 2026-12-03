@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '../utils/api';
 import { trapTabKey } from '../utils/focusTrap';
 import { getFriendlyErrorMessage } from '../utils/errorMessages';
+import { compressImageFile } from '../utils/media';
 import {
   ALLOWED_AVATAR_EXTENSIONS,
   ALLOWED_AVATAR_TYPES,
@@ -130,16 +131,23 @@ const NewGroupModal = ({
     });
   };
 
-  const handlePhotoChange = (event) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
+  const handlePhotoChange = async (event) => {
+    const rawFile = event.target.files?.[0];
+    if (!rawFile) return;
 
-    if (!isValidGroupPhoto(file)) {
+    if (!isValidGroupPhoto(rawFile)) {
       onToast?.('Please choose a JPG, PNG, or WEBP image.', { type: 'error' });
       event.target.value = '';
       return;
     }
 
+    if (rawFile.size > 25 * 1024 * 1024) {
+      onToast?.('Group photo must be 5 MB or less.', { type: 'error' });
+      event.target.value = '';
+      return;
+    }
+
+    const { file } = await compressImageFile(rawFile, 960, 0.84);
     if (file.size > MAX_AVATAR_BYTES) {
       onToast?.('Group photo must be 5 MB or less.', { type: 'error' });
       event.target.value = '';

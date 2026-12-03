@@ -1,20 +1,29 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import { SocketProvider } from './context/SocketContext';
 import { ToastProvider } from './context/ToastContext';
 import { CallProvider } from './context/CallContext';
-import CallModal from './components/CallModal';
 import ErrorBoundary from './components/ErrorBoundary';
 import OfflineBanner from './components/OfflineBanner';
 import ProtectedRoute from './components/ProtectedRoute';
-import Login from './pages/Login';
-import ChatPage from './pages/ChatPage';
-import Profile from './pages/Profile';
-import BlockedUsers from './pages/BlockedUsers';
-import JoinGroupPage from './pages/JoinGroupPage';
-import JoinChannelPage from './pages/JoinChannelPage';
-import NotFound from './pages/NotFound';
+import Logo from './components/Logo';
+
+const CallModal = lazy(() => import('./components/CallModal'));
+const Login = lazy(() => import('./pages/Login'));
+const ChatPage = lazy(() => import('./pages/ChatPage'));
+const Profile = lazy(() => import('./pages/Profile'));
+const BlockedUsers = lazy(() => import('./pages/BlockedUsers'));
+const JoinGroupPage = lazy(() => import('./pages/JoinGroupPage'));
+const JoinChannelPage = lazy(() => import('./pages/JoinChannelPage'));
+const NotFound = lazy(() => import('./pages/NotFound'));
+
+const PageLoadingFallback = () => (
+  <div className="screen-center loading-screen">
+    <Logo size="lg" variant="full" layout="stacked" className="loading-screen-logo" />
+    <div className="spinner" aria-hidden="true" />
+  </div>
+);
 
 function App() {
   return (
@@ -25,43 +34,47 @@ function App() {
             <CallProvider>
               <BrowserRouter>
                 <OfflineBanner />
-                <CallModal />
-                <Routes>
-                  <Route path="/login" element={<Login />} />
-                  <Route path="/join/:token" element={<JoinGroupPage />} />
-                  <Route path="/channel/join/:token" element={<JoinChannelPage />} />
+                <Suspense fallback={null}>
+                  <CallModal />
+                </Suspense>
+                <Suspense fallback={<PageLoadingFallback />}>
+                  <Routes>
+                    <Route path="/login" element={<Login />} />
+                    <Route path="/join/:token" element={<JoinGroupPage />} />
+                    <Route path="/channel/join/:token" element={<JoinChannelPage />} />
 
-                  <Route
-                    path="/chat"
-                    element={
-                      <ProtectedRoute>
-                        <ChatPage />
-                      </ProtectedRoute>
-                    }
-                  />
+                    <Route
+                      path="/chat"
+                      element={
+                        <ProtectedRoute>
+                          <ChatPage />
+                        </ProtectedRoute>
+                      }
+                    />
 
-                  <Route
-                    path="/profile"
-                    element={
-                      <ProtectedRoute>
-                        <Profile />
-                      </ProtectedRoute>
-                    }
-                  />
+                    <Route
+                      path="/profile"
+                      element={
+                        <ProtectedRoute>
+                          <Profile />
+                        </ProtectedRoute>
+                      }
+                    />
 
-                  <Route
-                    path="/blocked"
-                    element={
-                      <ProtectedRoute>
-                        <BlockedUsers />
-                      </ProtectedRoute>
-                    }
-                  />
+                    <Route
+                      path="/blocked"
+                      element={
+                        <ProtectedRoute>
+                          <BlockedUsers />
+                        </ProtectedRoute>
+                      }
+                    />
 
-                  {/* Default redirect & friendly 404 page */}
-                  <Route path="/" element={<Navigate to="/chat" replace />} />
-                  <Route path="*" element={<NotFound />} />
-                </Routes>
+                    {/* Default redirect & friendly 404 page */}
+                    <Route path="/" element={<Navigate to="/chat" replace />} />
+                    <Route path="*" element={<NotFound />} />
+                  </Routes>
+                </Suspense>
               </BrowserRouter>
             </CallProvider>
           </SocketProvider>

@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
 import { apiFetch } from '../utils/api';
+import { copyTextWithFallback, shareOrCopyLink } from '../utils/shareLink';
 import {
   audioExtensionFromMime,
   CLIENT_MEDIA_RULES,
@@ -18,54 +19,32 @@ import {
   validateClientMediaSelection,
 } from '../utils/media';
 import ChatHeader from './ChatHeader';
-import AudioMessagePlayer from './AudioMessagePlayer';
 import Avatar from './Avatar';
-import { UserProfileSheet } from './UserProfileSheet';
-import GroupInfoSheet from './GroupInfoSheet';
-import CallLogBubble from './CallLogBubble';
-import MessageInfoSheet from './MessageInfoSheet';
-import ForwardMessageModal from './ForwardMessageModal';
-import { MessageActionSheet, DeleteConfirmModal } from './MessageDialogs';
+import MessageRow, {
+  getMessageSnippet,
+  resolveSenderDisplayName,
+} from './MessageRow';
 import { useToast } from '../context/ToastContext';
 import { useCall } from '../context/CallContext';
 import { FRIENDLY_MESSAGES, getFriendlyErrorMessage } from '../utils/errorMessages';
 
+const UserProfileSheet = lazy(() => import('./UserProfileSheet'));
+const GroupInfoSheet = lazy(() => import('./GroupInfoSheet'));
+const MessageInfoSheet = lazy(() => import('./MessageInfoSheet'));
+const ForwardMessageModal = lazy(() => import('./ForwardMessageModal'));
+const MessageActionSheet = lazy(() =>
+  import('./MessageDialogs').then((mod) => ({ default: mod.MessageActionSheet }))
+);
+const DeleteConfirmModal = lazy(() =>
+  import('./MessageDialogs').then((mod) => ({ default: mod.DeleteConfirmModal }))
+);
+
 const MESSAGES_PER_PAGE = 30;
 const DELETE_EVERYONE_WINDOW_MS = 48 * 60 * 60 * 1000;
-
-const getMessageSnippet = (msg) => {
-  if (!msg) return '';
-  if (msg.deletedForEveryone) return 'This message was deleted';
-  if (msg.text) return msg.text;
-  if (msg.type === 'image') return 'Photo';
-  if (msg.type === 'video') return 'Video';
-  if (msg.type === 'audio') return 'Voice message';
-  if (msg.type === 'document') return msg.fileName || msg.file?.name || 'Document';
-  return 'Message';
-};
-
-const formatMessageTime = (isoDate) => {
-  if (!isoDate) return '';
-  return new Date(isoDate).toLocaleTimeString([], {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-};
-
-const formatDateDivider = (isoDate) => {
-  const date = new Date(isoDate);
-  const today = new Date();
-  const yesterday = new Date();
-  yesterday.setDate(today.getDate() - 1);
-
-  if (date.toDateString() === today.toDateString()) return 'Today';
-  if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
-  return date.toLocaleDateString([], {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-};
+const VIRTUAL_THRESHOLD = 80;
+const VIRTUAL_WINDOW_SIZE = 60;
+const VIRTUAL_STEP = 25;
+const ESTIMATED_ROW_HEIGHT = 76;
 
 const ChatWindow = ({
   selectedUser,
@@ -141,9 +120,12 @@ const ChatWindow = ({
   const [selectedMsgIds, setSelectedMsgIds] = useState([]);
   const [deleteModalState, setDeleteModalState] = useState(null); // { ids, canDeleteForEveryone }
   const [deletingMessages, setDeletingMessages] = useState(false);
+  const [windowRange, setWindowRange] = useState({ start: 0, end: VIRTUAL_WINDOW_SIZE });
 
   const messagesContainerRef = useRef(null);
   const messagesEndRef = useRef(null);
+  const messagesLenRef = useRef(0);
+  const windowScrollRafRef = useRef(null);
   const composerInputRef = useRef(null);
   const messageNodeRefs = useRef(new Map());
   const longPressTimerRef = useRef(null);
@@ -356,10 +338,83 @@ const ChatWindow = ({
   }, [isGroup, chatAllowed, isConnected, activeChatId, checkActiveGroupCall]);
 
   const scrollToBottom = useCallback((behavior = 'auto') => {
+    const total = messagesLenRef.current;
+    if (total > VIRTUAL_THRESHOLD) {
+      setWindowRange({
+        start: Math.max(0, total - VIRTUAL_WINDOW_SIZE),
+        end: total,
+      });
+    }
     requestAnimationFrame(() => {
       messagesEndRef.current?.scrollIntoView({ behavior });
     });
   }, []);
+
+  // Keep sliding render window anchored to latest messages unless scrolled up in huge histories
+  useEffect(() => {
+    const total = messages.length;
+    const prevTotal = messagesLenRef.current;
+    messagesLenRef.current = total;
+
+    if (total <= VIRTUAL_THRESHOLD) {
+      setWindowRange({ start: 0, end: total });
+      return;
+    }
+
+    setWindowRange((prev) => {
+      if (prevTotal === 0 || prev.end >= prevTotal) {
+        return { start: Math.max(0, total - VIRTUAL_WINDOW_SIZE), end: total };
+      }
+      return {
+        start: Math.min(prev.start, Math.max(0, total - 1)),
+        end: Math.min(total, Math.max(prev.end, prev.start + VIRTUAL_WINDOW_SIZE)),
+      };
+    });
+  }, [messages.length]);
+
+  const handleMessagesScroll = useCallback(() => {
+    if (messagesLenRef.current <= VIRTUAL_THRESHOLD) return;
+    if (windowScrollRafRef.current) return;
+
+    windowScrollRafRef.current = requestAnimationFrame(() => {
+      windowScrollRafRef.current = null;
+      const container = messagesContainerRef.current;
+      const total = messagesLenRef.current;
+      if (!container || total <= VIRTUAL_THRESHOLD) return;
+
+      setWindowRange((prev) => {
+        const curStart = Math.max(0, Math.min(prev.start, total));
+        const curEnd = Math.max(curStart, Math.min(prev.end, total));
+        const topSpacerPx = curStart * ESTIMATED_ROW_HEIGHT;
+        const bottomSpacerPx = Math.max(0, total - curEnd) * ESTIMATED_ROW_HEIGHT;
+        const viewTop = container.scrollTop;
+        const viewBottom = viewTop + container.clientHeight;
+        const totalEstHeight = container.scrollHeight;
+
+        if (curStart > 0 && viewTop - topSpacerPx < 320) {
+          const nextStart = Math.max(0, curStart - VIRTUAL_STEP);
+          const nextEnd = Math.min(total, Math.max(curEnd, nextStart + VIRTUAL_WINDOW_SIZE + VIRTUAL_STEP));
+          return { start: nextStart, end: nextEnd };
+        }
+
+        const renderedBottom = totalEstHeight - bottomSpacerPx;
+        if (curEnd < total && renderedBottom - viewBottom < 320) {
+          const nextEnd = Math.min(total, curEnd + VIRTUAL_STEP);
+          const nextStart = Math.max(0, nextEnd - (VIRTUAL_WINDOW_SIZE + VIRTUAL_STEP));
+          return { start: nextStart, end: nextEnd };
+        }
+
+        return prev;
+      });
+    });
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (windowScrollRafRef.current) cancelAnimationFrame(windowScrollRafRef.current);
+    },
+    []
+  );
 
   const stopTypingNow = useCallback(
     (targetId, groupMode = isGroup) => {
@@ -1407,31 +1462,22 @@ const ChatWindow = ({
     await onBlockUser(selectedUser._id);
   };
 
-  const handleOpenImageLightbox = async (msg) => {
-    if (!msg?.file) return;
-    let url = msg.file.url;
-    if (
-      msg.file.expiresAt &&
-      Date.now() >= msg.file.expiresAt - 30000 &&
-      !refreshedMediaIdsRef.current.has(msg._id)
-    ) {
-      const freshUrl = await handleRefreshExpiredFile(msg._id);
-      if (!freshUrl) return;
-      url = freshUrl;
-    }
-    setLightboxMedia({ ...msg.file, url, messageId: msg._id });
-  };
-
-  const getSenderDisplayName = useCallback(
-    (msg) => {
-      if (!msg) return '';
-      const sid = typeof msg.sender === 'object' ? msg.sender?._id : msg.sender;
-      if (sid === user?._id) return 'You';
-      if (typeof msg.sender === 'object' && msg.sender?.name) return msg.sender.name;
-      if (!isGroup && selectedUser?.name) return selectedUser.name;
-      return 'Member';
+  const handleOpenImageLightbox = useCallback(
+    async (msg) => {
+      if (!msg?.file) return;
+      let url = msg.file.url;
+      if (
+        msg.file.expiresAt &&
+        Date.now() >= msg.file.expiresAt - 30000 &&
+        !refreshedMediaIdsRef.current.has(msg._id)
+      ) {
+        const freshUrl = await handleRefreshExpiredFile(msg._id);
+        if (!freshUrl) return;
+        url = freshUrl;
+      }
+      setLightboxMedia({ ...msg.file, url, messageId: msg._id });
     },
-    [isGroup, selectedUser?.name, user?._id]
+    [handleRefreshExpiredFile]
   );
 
   const triggerMessageHighlight = useCallback((targetId) => {
@@ -1449,6 +1495,24 @@ const ChatWindow = ({
       if (existingNode) {
         existingNode.scrollIntoView({ behavior: 'smooth', block: 'center' });
         triggerMessageHighlight(targetMsgId);
+        return;
+      }
+
+      const loadedIndex = messages.findIndex((m) => m._id === targetMsgId);
+      if (loadedIndex !== -1) {
+        setWindowRange({
+          start: Math.max(0, loadedIndex - 30),
+          end: Math.min(messages.length, loadedIndex + 50),
+        });
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            const node = messageNodeRefs.current.get(targetMsgId);
+            if (node) {
+              node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              triggerMessageHighlight(targetMsgId);
+            }
+          });
+        });
         return;
       }
 
@@ -1489,7 +1553,12 @@ const ChatWindow = ({
           setHasMore(lastHasMore);
         }
 
-        if (merged.some((m) => m._id === targetMsgId)) {
+        const mergedIdx = merged.findIndex((m) => m._id === targetMsgId);
+        if (mergedIdx !== -1) {
+          setWindowRange({
+            start: Math.max(0, mergedIdx - 30),
+            end: Math.min(merged.length, mergedIdx + 50),
+          });
           requestAnimationFrame(() => {
             requestAnimationFrame(() => {
               const node = messageNodeRefs.current.get(targetMsgId);
@@ -1628,264 +1697,80 @@ const ChatWindow = ({
   const handleCopyText = useCallback(
     async (textValue) => {
       if (!textValue) return;
-      try {
-        await navigator.clipboard.writeText(textValue);
+      const res = await copyTextWithFallback(textValue);
+      if (res.ok) {
         toast.success('Copied text.');
-      } catch {
+      } else {
         toast.error('Could not copy automatically.');
       }
     },
     [toast]
   );
 
-  const startBubbleLongPress = (msg) => {
-    if (selectionMode || msg.type === 'system') return;
-    if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
-    longPressTimerRef.current = setTimeout(() => {
-      longPressTimerRef.current = null;
-      setActionMenuMsg(msg);
-    }, 450);
-  };
+  const handleShareMessage = useCallback(
+    async (msg) => {
+      if (!msg?.text || msg.deletedForEveryone) return;
+      await shareOrCopyLink({
+        text: msg.text,
+        title: 'TeleChat Message',
+        onToast: (message, opts) =>
+          opts?.type === 'error' ? toast.error(message) : toast.success(message),
+        copiedMessage: 'Copied text.',
+      });
+    },
+    [toast]
+  );
 
-  const cancelBubbleLongPress = () => {
+  const selectedMsgIdSet = useMemo(() => new Set(selectedMsgIds), [selectedMsgIds]);
+
+  const registerNodeRef = useCallback((msgId, el) => {
+    if (el) messageNodeRefs.current.set(msgId, el);
+    else messageNodeRefs.current.delete(msgId);
+  }, []);
+
+  const handleStatusThumbError = useCallback((msgId) => {
+    setFailedMediaIds((prev) => ({
+      ...prev,
+      [`sr-${msgId}`]: true,
+    }));
+  }, []);
+
+  const handleOpenSenderProfile = useCallback((userId) => {
+    setProfileSheetState({ userId, fromGroup: false });
+  }, []);
+
+  const handleRowCallBack = useCallback(
+    (callType) =>
+      isGroup
+        ? startGroupCall(selectedGroup, callType)
+        : startCall(selectedUser, callType),
+    [isGroup, selectedGroup, selectedUser, startCall, startGroupCall]
+  );
+
+  const startBubbleLongPress = useCallback(
+    (msg) => {
+      if (selectionMode || msg.type === 'system') return;
+      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = setTimeout(() => {
+        longPressTimerRef.current = null;
+        setActionMenuMsg(msg);
+      }, 450);
+    },
+    [selectionMode]
+  );
+
+  const cancelBubbleLongPress = useCallback(() => {
     if (longPressTimerRef.current) {
       clearTimeout(longPressTimerRef.current);
       longPressTimerRef.current = null;
     }
-  };
+  }, []);
 
-  const toggleMessageSelection = (msgId) => {
+  const toggleMessageSelection = useCallback((msgId) => {
     setSelectedMsgIds((prev) =>
       prev.includes(msgId) ? prev.filter((id) => id !== msgId) : [...prev, msgId]
     );
-  };
-
-  const renderTextWithMentions = (msg) => {
-    const rawText = msg.text || '';
-    if (!rawText) return null;
-
-    const mentionHandleSet = new Set();
-    const myHandle = user?.username ? `@${user.username.toLowerCase()}` : '';
-    const myFirstToken = user?.name ? `@${user.name.split(/\s+/)[0].toLowerCase()}` : '';
-    let mentionsMe = false;
-
-    (msg.mentions || []).forEach((m) => {
-      if (m?._id === user?._id) mentionsMe = true;
-      if (m?.username) mentionHandleSet.add(`@${m.username.toLowerCase()}`);
-      if (m?.name) mentionHandleSet.add(`@${m.name.split(/\s+/)[0].toLowerCase()}`);
-    });
-
-    if (mentionHandleSet.size === 0 && !rawText.includes('@')) {
-      return rawText;
-    }
-
-    const parts = rawText.split(/(@[a-zA-Z0-9_]{2,32})/g);
-    return parts.map((part, idx) => {
-      if (!part.startsWith('@')) return part;
-      const lower = part.toLowerCase();
-      const isMe = (myHandle && lower === myHandle) || (mentionsMe && lower === myFirstToken);
-      const isMention = isMe || mentionHandleSet.has(lower);
-      if (!isMention) return part;
-      return (
-        <span key={idx} className={`mention-token ${isMe ? 'me' : ''}`}>
-          {part}
-        </span>
-      );
-    });
-  };
-
-  const renderMessageContent = (msg) => {
-    if (msg.deletedForEveryone) {
-      return (
-        <div className="msg-text msg-deleted-text">
-          This message was deleted
-        </div>
-      );
-    }
-
-    const msgType = msg.type || 'text';
-    const senderId = typeof msg.sender === 'object' ? msg.sender?._id : msg.sender;
-    const isMine = senderId === user._id;
-    const isMediaType = ['image', 'video', 'audio', 'document'].includes(msgType);
-    const isUnavailable =
-      isMediaType &&
-      (Boolean(msg.file?.unavailable) ||
-        Boolean(failedMediaIds[msg._id]) ||
-        !msg.file?.url);
-
-    return (
-      <>
-        {msg.forwarded && <div className="msg-forwarded-tag">Forwarded</div>}
-
-        {msg.replyTo?._id && (
-          <button
-            type="button"
-            className="msg-reply-quote"
-            onClick={() => jumpToMessage(msg.replyTo._id)}
-          >
-            <div className="msg-reply-author">{getSenderDisplayName(msg.replyTo)}</div>
-            <div className="msg-reply-snippet">{getMessageSnippet(msg.replyTo)}</div>
-          </button>
-        )}
-
-        {msg.statusReply && (
-          <div
-            className="msg-status-reply-card"
-            style={
-              msg.statusReply.type === 'text' && msg.statusReply.backgroundColor
-                ? { borderLeftColor: msg.statusReply.backgroundColor }
-                : undefined
-            }
-            aria-label="Reply to status update"
-          >
-            <div className="msg-status-reply-copy">
-              <div className="msg-reply-author">
-                {msg.statusReply.owner === user?._id
-                  ? 'Your status'
-                  : `${msg.statusReply.ownerName || 'Contact'} · Status`}
-              </div>
-              <div className="msg-reply-snippet">
-                {msg.statusReply.type === 'text'
-                  ? msg.statusReply.text || 'Text status'
-                  : msg.statusReply.caption ||
-                    (msg.statusReply.type === 'video'
-                      ? 'Video status'
-                      : 'Photo status')}
-              </div>
-            </div>
-
-            {msg.statusReply.type === 'text' ? (
-              <span
-                className="msg-status-reply-swatch"
-                style={{
-                  backgroundColor: msg.statusReply.backgroundColor || '#0f766e',
-                }}
-                aria-hidden="true"
-              >
-                Aa
-              </span>
-            ) : msg.statusReply.type === 'image' &&
-              msg.statusReply.mediaUrl &&
-              !failedMediaIds[`sr-${msg._id}`] ? (
-              <img
-                src={msg.statusReply.mediaUrl}
-                alt="Status thumbnail"
-                className="msg-status-reply-thumb"
-                loading="lazy"
-                onError={() =>
-                  setFailedMediaIds((prev) => ({
-                    ...prev,
-                    [`sr-${msg._id}`]: true,
-                  }))
-                }
-              />
-            ) : (
-              <span className="msg-status-reply-badge" aria-hidden="true">
-                {msg.statusReply.type === 'video' ? '▶' : '📷'}
-              </span>
-            )}
-          </div>
-        )}
-
-        {isUnavailable && (
-          <div className="msg-file-unavailable" role="status">
-            <span className="msg-unavailable-icon" aria-hidden="true">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <circle cx="12" cy="12" r="10" />
-                <line x1="4.93" y1="4.93" x2="19.07" y2="19.07" />
-              </svg>
-            </span>
-            <div className="msg-unavailable-copy">
-              <div className="msg-unavailable-title">
-                {FRIENDLY_MESSAGES.FILE_UNAVAILABLE}
-              </div>
-              {msg.file?.name && (
-                <div className="msg-unavailable-name" title={msg.file.name}>
-                  {msg.file.name}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {!isUnavailable && msgType === 'image' && (
-          <button
-            type="button"
-            className="msg-image-btn"
-            onClick={() => handleOpenImageLightbox(msg)}
-            aria-label={`Preview ${msg.file.name || 'image'}`}
-          >
-            <img
-              src={msg.file.url}
-              alt={msg.file.name || 'Shared photo'}
-              className="msg-image"
-              loading="lazy"
-              decoding="async"
-              onError={() => handleRefreshExpiredFile(msg._id)}
-            />
-          </button>
-        )}
-
-        {!isUnavailable && msgType === 'video' && (
-          <video
-            src={msg.file.url}
-            className="msg-video"
-            controls
-            preload="none"
-            playsInline
-            onError={() => handleRefreshExpiredFile(msg._id)}
-          />
-        )}
-
-        {!isUnavailable && msgType === 'audio' && (
-          <AudioMessagePlayer
-            src={msg.file.url}
-            duration={msg.file?.duration || msg.duration || 0}
-            isMine={isMine}
-            messageId={msg._id}
-            unavailable={isUnavailable}
-            onRefreshUrl={handleRefreshExpiredFile}
-          />
-        )}
-
-        {!isUnavailable && msgType === 'document' && (
-          <div className="msg-doc-card">
-            <span className="msg-doc-badge">
-              {getDocExtensionBadge(msg.file.name, msg.file.mimeType)}
-            </span>
-            <div className="msg-doc-info">
-              <div className="msg-doc-name" title={msg.file.name}>
-                {msg.file.name || 'Document'}
-              </div>
-              <div className="msg-doc-size">{formatFileSize(msg.file.size)}</div>
-            </div>
-            <button
-              type="button"
-              className="msg-doc-download"
-              onClick={() =>
-                downloadMediaFile(msg.file.url, msg.file.name, {
-                  messageId: msg._id,
-                  expiresAt: msg.file.expiresAt,
-                  onUrlRefreshed: applyRefreshedMediaUrl,
-                  onUnavailable: markMediaUnavailable,
-                })
-              }
-              aria-label={`Download ${msg.file.name || 'document'}`}
-              title="Download"
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="7 10 12 15 17 10" />
-                <line x1="12" y1="15" x2="12" y2="3" />
-              </svg>
-            </button>
-          </div>
-        )}
-
-        {msg.text && <div className="msg-text">{renderTextWithMentions(msg)}</div>}
-      </>
-    );
-  };
+  }, []);
 
   if (!activeTarget) {
     return (
@@ -1900,8 +1785,21 @@ const ChatWindow = ({
   const isOnline = !isGroup && chatAllowed && onlineUserIds.has(selectedUser._id);
   const safePinIdx = pinnedItems.length > 0 ? activePinIndex % pinnedItems.length : 0;
   const activePin = pinnedItems[safePinIdx] || null;
-  const mentionsMeFilter = (msg) =>
-    Boolean((msg.mentions || []).some((m) => m?._id === user?._id));
+  const isVirtualized = messages.length > VIRTUAL_THRESHOLD;
+  const effectiveStart = isVirtualized
+    ? Math.max(0, Math.min(windowRange.start, messages.length))
+    : 0;
+  const effectiveEnd = isVirtualized
+    ? Math.max(effectiveStart, Math.min(windowRange.end, messages.length))
+    : messages.length;
+  const visibleMessages = isVirtualized
+    ? messages.slice(effectiveStart, effectiveEnd)
+    : messages;
+  const topSpacerPx = isVirtualized ? effectiveStart * ESTIMATED_ROW_HEIGHT : 0;
+  const bottomSpacerPx = isVirtualized
+    ? Math.max(0, messages.length - effectiveEnd) * ESTIMATED_ROW_HEIGHT
+    : 0;
+  const callBackDisabled = !isConnected || callState !== 'idle';
 
   const ongoingGroupCall = isGroup ? activeGroupCalls.get(activeChatId) : null;
   const showJoinGroupCallBanner = Boolean(
@@ -2030,7 +1928,7 @@ const ChatWindow = ({
       )}
 
       {/* Messages area */}
-      <div className="messages-area" ref={messagesContainerRef}>
+      <div className="messages-area" ref={messagesContainerRef} onScroll={handleMessagesScroll}>
         {hasMore && chatAllowed && (
           <div className="load-more-wrap">
             <button
@@ -2071,136 +1969,69 @@ const ChatWindow = ({
             </div>
           </div>
         ) : (
-          messages.map((msg, idx) => {
-            const senderId = typeof msg.sender === 'object' ? msg.sender?._id : msg.sender;
-            const isMine = senderId === user._id;
-            const currentDateStr = new Date(msg.createdAt).toDateString();
-            const prevDateStr =
-              idx > 0 ? new Date(messages[idx - 1].createdAt).toDateString() : null;
-            const showDivider = currentDateStr !== prevDateStr;
+          <>
+            {topSpacerPx > 0 && (
+              <div style={{ height: `${topSpacerPx}px`, flexShrink: 0 }} aria-hidden="true" />
+            )}
+            {visibleMessages.map((msg, localIdx) => {
+              const idx = effectiveStart + localIdx;
+              const senderId = typeof msg.sender === 'object' ? msg.sender?._id : msg.sender;
+              const isMine = senderId === user._id;
+              const currentDateStr = new Date(msg.createdAt).toDateString();
+              const prevDateStr =
+                idx > 0 ? new Date(messages[idx - 1].createdAt).toDateString() : null;
+              const showDivider = currentDateStr !== prevDateStr;
 
-            return (
-              <React.Fragment key={msg._id}>
-                {showDivider && (
-                  <div className="date-divider">{formatDateDivider(msg.createdAt)}</div>
-                )}
-
-                {msg.type === 'system' ? (
-                  msg.callMeta ? (
-                    <CallLogBubble
-                      message={msg}
-                      viewerId={user._id}
-                      canCallBack={chatAllowed}
-                      callBackDisabled={!isConnected || callState !== 'idle'}
-                      onCallBack={(callType) =>
-                        isGroup
-                          ? startGroupCall(selectedGroup, callType)
-                          : startCall(selectedUser, callType)
-                      }
-                    />
-                  ) : (
-                    <div className="date-divider">{msg.text}</div>
-                  )
-                ) : (
-                  <div
-                    ref={(el) => {
-                      if (el) messageNodeRefs.current.set(msg._id, el);
-                      else messageNodeRefs.current.delete(msg._id);
-                    }}
-                    className={`message-row ${isMine ? 'mine' : 'theirs'} ${
-                      highlightedMsgId === msg._id ? 'msg-highlighted' : ''
-                    } ${selectionMode && selectedMsgIds.includes(msg._id) ? 'msg-selected' : ''}`}
-                    onClick={
-                      selectionMode ? () => toggleMessageSelection(msg._id) : undefined
-                    }
-                  >
-                    {selectionMode && (
-                      <input
-                        type="checkbox"
-                        className="msg-select-checkbox"
-                        checked={selectedMsgIds.includes(msg._id)}
-                        onChange={() => toggleMessageSelection(msg._id)}
-                        onClick={(e) => e.stopPropagation()}
-                        aria-label="Select message"
-                      />
-                    )}
-                    <div
-                      className={`message-bubble ${
-                        mentionsMeFilter(msg) && !msg.deletedForEveryone ? 'mentions-me' : ''
-                      }`}
-                      onTouchStart={() => startBubbleLongPress(msg)}
-                      onTouchMove={cancelBubbleLongPress}
-                      onTouchEnd={cancelBubbleLongPress}
-                      onTouchCancel={cancelBubbleLongPress}
-                    >
-                      {!selectionMode && (
-                        <button
-                          type="button"
-                          className="msg-menu-trigger"
-                          aria-label="Message options"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setActionMenuMsg(msg);
-                          }}
-                        >
-                          &#8942;
-                        </button>
-                      )}
-                      {isGroup && !isMine && msg.sender?.name && (
-                        msg.sender?._id ? (
-                          <button
-                            type="button"
-                            className="msg-group-sender msg-group-sender-btn"
-                            onClick={() =>
-                              setProfileSheetState({
-                                userId: msg.sender._id,
-                                fromGroup: false,
-                              })
-                            }
-                          >
-                            {msg.sender.name}
-                          </button>
-                        ) : (
-                          <div className="msg-group-sender">{msg.sender.name}</div>
-                        )
-                      )}
-                      {renderMessageContent(msg)}
-                      <div className="message-meta">
-                        {isGroup && pinnedMessageIdSet.has(msg._id) && !msg.deletedForEveryone && (
-                          <span className="msg-pin-tag" title="Pinned">
-                            📌
-                          </span>
-                        )}
-                        <span>{formatMessageTime(msg.createdAt)}</span>
-                        {!isGroup && isMine && !msg.deletedForEveryone && (
-                          <span
-                            className={`ticks ${msg.seen ? 'seen' : ''}`}
-                            title={msg.seen ? 'Seen' : 'Sent'}
-                          >
-                            {msg.seen ? '✓✓' : '✓'}
-                          </span>
-                        )}
-                        {isGroup && isMine && !msg.deletedForEveryone && (
-                          <span
-                            className={`ticks ${(msg.seenCount || 0) > 0 ? 'seen' : ''}`}
-                            title={
-                              (msg.seenCount || 0) > 0
-                                ? `Seen by ${msg.seenCount}`
-                                : (msg.deliveredCount || 0) > 0
-                                ? 'Delivered'
-                                : 'Sent'
-                            }
-                          >
-                            {(msg.seenCount || 0) > 0 || (msg.deliveredCount || 0) > 0 ? '✓✓' : '✓'}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </React.Fragment>
-            );
-          })
+              return (
+                <MessageRow
+                  key={msg._id}
+                  msg={msg}
+                  showDivider={showDivider}
+                  isMine={isMine}
+                  isGroup={isGroup}
+                  viewerId={user._id}
+                  viewerName={user?.name}
+                  viewerUsername={user?.username}
+                  selectedUserName={selectedUser?.name}
+                  chatAllowed={chatAllowed}
+                  callBackDisabled={callBackDisabled}
+                  isHighlighted={highlightedMsgId === msg._id}
+                  selectionMode={selectionMode}
+                  isSelected={selectedMsgIdSet.has(msg._id)}
+                  isPinned={pinnedMessageIdSet.has(msg._id)}
+                  isMediaFailed={Boolean(failedMediaIds[msg._id])}
+                  isStatusThumbFailed={Boolean(failedMediaIds[`sr-${msg._id}`])}
+                  registerNodeRef={registerNodeRef}
+                  onToggleSelect={toggleMessageSelection}
+                  onOpenMenu={setActionMenuMsg}
+                  onStartLongPress={startBubbleLongPress}
+                  onCancelLongPress={cancelBubbleLongPress}
+                  onOpenProfile={handleOpenSenderProfile}
+                  onJumpToMessage={jumpToMessage}
+                  onCallBack={handleRowCallBack}
+                  onOpenImageLightbox={handleOpenImageLightbox}
+                  onRefreshExpiredFile={handleRefreshExpiredFile}
+                  onUrlRefreshed={applyRefreshedMediaUrl}
+                  onMediaUnavailable={markMediaUnavailable}
+                  onStatusThumbError={handleStatusThumbError}
+                />
+              );
+            })}
+            {bottomSpacerPx > 0 && (
+              <div style={{ height: `${bottomSpacerPx}px`, flexShrink: 0 }} aria-hidden="true" />
+            )}
+            {isVirtualized && effectiveEnd < messages.length && (
+              <div className="load-more-wrap">
+                <button
+                  type="button"
+                  className="load-more-btn"
+                  onClick={() => scrollToBottom('smooth')}
+                >
+                  Jump to latest messages ↓
+                </button>
+              </div>
+            )}
+          </>
         )}
 
         <div ref={messagesEndRef} />
@@ -2411,7 +2242,13 @@ const ChatWindow = ({
             <div className="composer-reply-bar" role="region" aria-label="Replying to message">
               <div className="composer-reply-copy">
                 <div className="msg-reply-author">
-                  Replying to {getSenderDisplayName(replyingTo)}
+                  Replying to{' '}
+                  {resolveSenderDisplayName(
+                    replyingTo,
+                    user?._id,
+                    isGroup,
+                    selectedUser?.name
+                  )}
                 </div>
                 <div className="msg-reply-snippet">{getMessageSnippet(replyingTo)}</div>
               </div>
@@ -2571,109 +2408,134 @@ const ChatWindow = ({
         </div>
       )}
 
-      <MessageActionSheet
-        message={actionMenuMsg}
-        isOpen={Boolean(actionMenuMsg)}
-        isGroup={isGroup}
-        isMine={
-          Boolean(
-            actionMenuMsg &&
-              ((typeof actionMenuMsg.sender === 'object'
-                ? actionMenuMsg.sender?._id
-                : actionMenuMsg.sender) === user?._id)
-          )
-        }
-        canPin={canPinInGroup}
-        isPinned={Boolean(actionMenuMsg && pinnedMessageIdSet.has(actionMenuMsg._id))}
-        canViewInfo={Boolean(
-          actionMenuMsg &&
-            (((typeof actionMenuMsg.sender === 'object'
-              ? actionMenuMsg.sender?._id
-              : actionMenuMsg.sender) === user?._id) ||
-              (isGroup && isGroupAdmin))
-        )}
-        onClose={() => setActionMenuMsg(null)}
-        onReply={(msg) => {
-          setReplyingTo(msg);
-          requestAnimationFrame(() => composerInputRef.current?.focus());
-        }}
-        onCopy={handleCopyText}
-        onForward={(msg) => setForwardModalMsg(msg)}
-        onTogglePin={handleTogglePin}
-        onInfo={(msg) => setInfoModalMsg(msg)}
-        onSelectMultiple={(firstMsgId) => {
-          setSelectionMode(true);
-          setSelectedMsgIds([firstMsgId]);
-        }}
-        onDelete={(msg) => openDeleteModalForIds([msg._id])}
-      />
+      {actionMenuMsg && (
+        <Suspense fallback={null}>
+          <MessageActionSheet
+            message={actionMenuMsg}
+            isOpen={Boolean(actionMenuMsg)}
+            isGroup={isGroup}
+            isMine={
+              Boolean(
+                actionMenuMsg &&
+                  ((typeof actionMenuMsg.sender === 'object'
+                    ? actionMenuMsg.sender?._id
+                    : actionMenuMsg.sender) === user?._id)
+              )
+            }
+            canPin={canPinInGroup}
+            isPinned={Boolean(actionMenuMsg && pinnedMessageIdSet.has(actionMenuMsg._id))}
+            canViewInfo={Boolean(
+              actionMenuMsg &&
+                (((typeof actionMenuMsg.sender === 'object'
+                  ? actionMenuMsg.sender?._id
+                  : actionMenuMsg.sender) === user?._id) ||
+                  (isGroup && isGroupAdmin))
+            )}
+            onClose={() => setActionMenuMsg(null)}
+            onReply={(msg) => {
+              setReplyingTo(msg);
+              requestAnimationFrame(() => composerInputRef.current?.focus());
+            }}
+            onCopy={handleCopyText}
+            onShare={handleShareMessage}
+            onForward={(msg) => setForwardModalMsg(msg)}
+            onTogglePin={handleTogglePin}
+            onInfo={(msg) => setInfoModalMsg(msg)}
+            onSelectMultiple={(firstMsgId) => {
+              setSelectionMode(true);
+              setSelectedMsgIds([firstMsgId]);
+            }}
+            onDelete={(msg) => openDeleteModalForIds([msg._id])}
+          />
+        </Suspense>
+      )}
 
-      <DeleteConfirmModal
-        isOpen={Boolean(deleteModalState)}
-        count={deleteModalState?.ids?.length || 1}
-        canDeleteForEveryone={Boolean(deleteModalState?.canDeleteForEveryone)}
-        deleting={deletingMessages}
-        onCancel={() => !deletingMessages && setDeleteModalState(null)}
-        onDeleteForMe={() =>
-          deleteModalState?.ids && executeDelete(deleteModalState.ids, 'me')
-        }
-        onDeleteForEveryone={() =>
-          deleteModalState?.ids && executeDelete(deleteModalState.ids, 'everyone')
-        }
-      />
+      {deleteModalState && (
+        <Suspense fallback={null}>
+          <DeleteConfirmModal
+            isOpen={Boolean(deleteModalState)}
+            count={deleteModalState?.ids?.length || 1}
+            canDeleteForEveryone={Boolean(deleteModalState?.canDeleteForEveryone)}
+            deleting={deletingMessages}
+            onCancel={() => !deletingMessages && setDeleteModalState(null)}
+            onDeleteForMe={() =>
+              deleteModalState?.ids && executeDelete(deleteModalState.ids, 'me')
+            }
+            onDeleteForEveryone={() =>
+              deleteModalState?.ids && executeDelete(deleteModalState.ids, 'everyone')
+            }
+          />
+        </Suspense>
+      )}
 
-      <MessageInfoSheet
-        message={infoModalMsg}
-        isOpen={Boolean(infoModalMsg)}
-        onClose={() => setInfoModalMsg(null)}
-      />
+      {infoModalMsg && (
+        <Suspense fallback={null}>
+          <MessageInfoSheet
+            message={infoModalMsg}
+            isOpen={Boolean(infoModalMsg)}
+            onClose={() => setInfoModalMsg(null)}
+          />
+        </Suspense>
+      )}
 
-      <ForwardMessageModal
-        message={forwardModalMsg}
-        contacts={contacts}
-        groups={groups}
-        isOpen={Boolean(forwardModalMsg)}
-        onClose={() => setForwardModalMsg(null)}
-      />
+      {forwardModalMsg && (
+        <Suspense fallback={null}>
+          <ForwardMessageModal
+            message={forwardModalMsg}
+            contacts={contacts}
+            groups={groups}
+            isOpen={Boolean(forwardModalMsg)}
+            onClose={() => setForwardModalMsg(null)}
+          />
+        </Suspense>
+      )}
 
-      <GroupInfoSheet
-        group={selectedGroup}
-        contacts={contacts}
-        isOpen={Boolean(isGroup && groupSheetOpen)}
-        onClose={() => setGroupSheetOpen(false)}
-        returnFocusRef={headerProfileTriggerRef}
-        onGroupUpdated={onGroupUpdated}
-        onGroupLeft={(leftGroupId) => {
-          setGroupSheetOpen(false);
-          onGroupRemoved?.(leftGroupId);
-        }}
-        onGroupDeleted={(deletedGroupId) => {
-          setGroupSheetOpen(false);
-          onGroupRemoved?.(deletedGroupId);
-        }}
-        onSelectMember={(memberId) => {
-          setGroupSheetOpen(false);
-          setProfileSheetState({ userId: memberId, fromGroup: true });
-        }}
-      />
+      {isGroup && groupSheetOpen && (
+        <Suspense fallback={null}>
+          <GroupInfoSheet
+            group={selectedGroup}
+            contacts={contacts}
+            isOpen={Boolean(isGroup && groupSheetOpen)}
+            onClose={() => setGroupSheetOpen(false)}
+            returnFocusRef={headerProfileTriggerRef}
+            onGroupUpdated={onGroupUpdated}
+            onGroupLeft={(leftGroupId) => {
+              setGroupSheetOpen(false);
+              onGroupRemoved?.(leftGroupId);
+            }}
+            onGroupDeleted={(deletedGroupId) => {
+              setGroupSheetOpen(false);
+              onGroupRemoved?.(deletedGroupId);
+            }}
+            onSelectMember={(memberId) => {
+              setGroupSheetOpen(false);
+              setProfileSheetState({ userId: memberId, fromGroup: true });
+            }}
+          />
+        </Suspense>
+      )}
 
-      <UserProfileSheet
-        userId={profileSheetState?.userId}
-        isOpen={Boolean(profileSheetState?.userId)}
-        onClose={() => setProfileSheetState(null)}
-        onBack={
-          profileSheetState?.fromGroup
-            ? () => {
-                setProfileSheetState(null);
-                setGroupSheetOpen(true);
-              }
-            : null
-        }
-        returnFocusRef={headerProfileTriggerRef}
-        onMessageUser={onOpenDirectChat}
-        onBlockUser={onBlockUser}
-        onUnblockUser={onUnblockUser}
-      />
+      {profileSheetState?.userId && (
+        <Suspense fallback={null}>
+          <UserProfileSheet
+            userId={profileSheetState?.userId}
+            isOpen={Boolean(profileSheetState?.userId)}
+            onClose={() => setProfileSheetState(null)}
+            onBack={
+              profileSheetState?.fromGroup
+                ? () => {
+                    setProfileSheetState(null);
+                    setGroupSheetOpen(true);
+                  }
+                : null
+            }
+            returnFocusRef={headerProfileTriggerRef}
+            onMessageUser={onOpenDirectChat}
+            onBlockUser={onBlockUser}
+            onUnblockUser={onUnblockUser}
+          />
+        </Suspense>
+      )}
     </main>
   );
 };

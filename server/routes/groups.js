@@ -336,7 +336,7 @@ router.get(
 
     const groupIds = groups.map((g) => g._id);
 
-    const [lastMessagesAgg, unreadAgg] = await Promise.all([
+    const [lastMessagesAgg, unreadAgg, contactSet, blockedIds] = await Promise.all([
       Message.aggregate([
         { $match: { group: { $in: groupIds }, deletedFor: { $ne: req.user._id } } },
         { $sort: { createdAt: -1, _id: -1 } },
@@ -365,7 +365,10 @@ router.get(
           },
         },
       ]),
+      getAcceptedContactIdSet(req.user._id),
+      getBlockedUserIdsFor(req.user._id),
     ]);
+    const blockedSet = new Set(blockedIds);
 
     const lastDocs = lastMessagesAgg.map((item) => item.lastMessage);
     await User.populate(lastDocs, {
@@ -399,8 +402,11 @@ router.get(
       });
 
     const viewerPrivacy = normalizeSettings(req.user.settings).privacy;
+    const viewerSets = { contactSet, blockedSet };
     const sanitizedList = await Promise.all(
-      enrichedGroups.map((g) => sanitizeGroupForViewer(g, req.user._id, viewerPrivacy))
+      enrichedGroups.map((g) =>
+        sanitizeGroupForViewer(g, req.user._id, viewerPrivacy, viewerSets)
+      )
     );
     const visibleGroups = sanitizedList.map((g) => {
       const stats = statsByGroupId.get(g._id.toString()) || { unreadCount: 0, mentionCount: 0 };

@@ -201,13 +201,22 @@ const populateGroupById = async (groupId) => {
  * to all populated user objects inside a group (and optional lastMessage.sender),
  * while hydrating the group's own S3 photo key safely and keeping secret invite details admin-only.
  */
-const sanitizeGroupForViewer = async (group, viewerUserId, viewerPrivacy = null) => {
+const sanitizeGroupForViewer = async (
+  group,
+  viewerUserId,
+  viewerPrivacy = null,
+  viewerSets = null
+) => {
   if (!group) return null;
   const viewerIdStr = viewerUserId.toString();
 
-  const [contactSet, blockedIds, resolvedViewerPrivacy] = await Promise.all([
-    getAcceptedContactIdSet(viewerUserId),
-    getBlockedUserIdsFor(viewerUserId),
+  const [contactSet, blockedSet, resolvedViewerPrivacy] = await Promise.all([
+    viewerSets?.contactSet
+      ? Promise.resolve(viewerSets.contactSet)
+      : getAcceptedContactIdSet(viewerUserId),
+    viewerSets?.blockedSet
+      ? Promise.resolve(viewerSets.blockedSet)
+      : getBlockedUserIdsFor(viewerUserId).then((ids) => new Set(ids)),
     viewerPrivacy
       ? Promise.resolve(viewerPrivacy)
       : User.findById(viewerUserId)
@@ -215,7 +224,6 @@ const sanitizeGroupForViewer = async (group, viewerUserId, viewerPrivacy = null)
           .lean()
           .then((doc) => normalizeSettings(doc?.settings).privacy),
   ]);
-  const blockedSet = new Set(blockedIds);
 
   const sanitizeUser = (u) => {
     if (!u || !u._id) return u;
@@ -364,9 +372,29 @@ const emitSanitizedGroupEvent = async (
     if (memberId) recipientSet.add(memberId);
   });
 
+  const recipientIds = Array.from(recipientSet);
+  let privacyByUserId = new Map();
+  if (recipientIds.length > 0 && typeof User.find === 'function') {
+    const userDocs = await User.find({ _id: { $in: recipientIds } })
+      .select('settings')
+      .lean();
+    (userDocs || []).forEach((doc) => {
+      if (doc?._id) {
+        privacyByUserId.set(
+          doc._id.toString(),
+          normalizeSettings(doc.settings).privacy
+        );
+      }
+    });
+  }
+
   await Promise.all(
-    Array.from(recipientSet).map(async (viewerId) => {
-      const sanitizedGroup = await sanitizeGroupForViewer(rawGroup, viewerId);
+    recipientIds.map(async (viewerId) => {
+      const sanitizedGroup = await sanitizeGroupForViewer(
+        rawGroup,
+        viewerId,
+        privacyByUserId.get(viewerId) || null
+      );
       io.to(viewerId).emit(eventName, buildPayload(sanitizedGroup, viewerId));
     })
   );
@@ -409,24 +437,42 @@ const resolveValidNewMembers = async (
     uniqueNewIds.push(idStr);
   }
 
+  if (uniqueNewIds.length === 0) {
+    return uniqueNewIds;
+  }
+
+  const [existingUsers, blockedIds, contactSet] = await Promise.all([
+    User.find({ _id: { $in: uniqueNewIds } }).select('_id').lean(),
+    getBlockedUserIdsFor(actingIdStr),
+    getAcceptedContactIdSet(actingIdStr),
+  ]);
+
+  const existingUserSet = new Set(
+    (existingUsers || []).map((u) => (u._id || u).toString())
+  );
+  const blockedSet = new Set(blockedIds || []);
+
   for (const memberId of uniqueNewIds) {
-    const exists = await User.exists({ _id: memberId });
-    if (!exists) {
+    if (!existingUserSet.has(memberId)) {
       throw createHttpError(
         404,
         'One of the selected contacts could not be found.',
         ERROR_CODES.USER_NOT_FOUND
       );
     }
-
-    try {
-      await assertCanChat(actingIdStr, memberId);
-    } catch (err) {
-      const msg =
-        err?.message && err.message.includes('not available')
-          ? 'This person cannot be added right now.'
-          : 'You can only add people from your contacts.';
-      throw createHttpError(403, msg, ERROR_CODES.NOT_ALLOWED);
+    if (blockedSet.has(memberId)) {
+      throw createHttpError(
+        403,
+        'This person cannot be added right now.',
+        ERROR_CODES.NOT_ALLOWED
+      );
+    }
+    if (!contactSet.has(memberId)) {
+      throw createHttpError(
+        403,
+        'You can only add people from your contacts.',
+        ERROR_CODES.NOT_ALLOWED
+      );
     }
   }
 

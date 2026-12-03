@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { apiFetch } from '../utils/api';
 import { getFriendlyErrorMessage } from '../utils/errorMessages';
+import { shareOrCopyLink } from '../utils/shareLink';
 import {
   compressImageFile,
   formatFileSize,
@@ -20,7 +21,8 @@ import {
   mergeChannelReactions,
 } from '../utils/channelUtils';
 import Avatar from './Avatar';
-import ChannelInfoSheet from './ChannelInfoSheet';
+
+const ChannelInfoSheet = lazy(() => import('./ChannelInfoSheet'));
 
 const ChannelWindow = ({
   channel,
@@ -231,13 +233,15 @@ const ChannelWindow = ({
 
   const handleShareClick = async () => {
     if (!shareUrl) return;
-    try {
-      await navigator.clipboard.writeText(shareUrl);
-      showToast('Channel link copied!', { type: 'success' });
-    } catch {
-      setInfoOpen(true);
-      showToast('Open Channel info to copy the link.', { type: 'info' });
-    }
+    await shareOrCopyLink({
+      url: shareUrl,
+      title: channel?.name ? `${channel.name} on TeleChat` : 'TeleChat Channel',
+      text: channel?.name
+        ? `Follow "${channel.name}" on TeleChat:`
+        : 'Follow this channel on TeleChat:',
+      onToast: showToast,
+      copiedMessage: 'Link copied.',
+    });
   };
 
   const handleToggleFollow = async () => {
@@ -1108,17 +1112,21 @@ const ChannelWindow = ({
       )}
 
       {/* Channel Info & Admin Sheet */}
-      <ChannelInfoSheet
-        channel={channel}
-        isOpen={infoOpen}
-        onClose={handleCloseInfo}
-        onChannelUpdated={onChannelUpdated}
-        onChannelFollowed={onChannelFollowed}
-        onChannelUnfollowed={onChannelUnfollowed}
-        onChannelDeleted={onChannelDeleted}
-        onToast={showToast}
-        returnFocusRef={infoTriggerRef}
-      />
+      {infoOpen && (
+        <Suspense fallback={null}>
+          <ChannelInfoSheet
+            channel={channel}
+            isOpen={infoOpen}
+            onClose={handleCloseInfo}
+            onChannelUpdated={onChannelUpdated}
+            onChannelFollowed={onChannelFollowed}
+            onChannelUnfollowed={onChannelUnfollowed}
+            onChannelDeleted={onChannelDeleted}
+            onToast={showToast}
+            returnFocusRef={infoTriggerRef}
+          />
+        </Suspense>
+      )}
 
       {/* Image Lightbox Preview */}
       {lightboxImage && (

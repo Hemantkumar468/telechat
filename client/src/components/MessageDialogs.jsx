@@ -12,6 +12,7 @@ export const MessageActionSheet = ({
   onClose,
   onReply,
   onCopy,
+  onShare,
   onForward,
   onTogglePin,
   onInfo,
@@ -96,6 +97,19 @@ export const MessageActionSheet = ({
               }}
             >
               Forward
+            </button>
+          )}
+
+          {hasCopyableText && typeof onShare === 'function' && (
+            <button
+              type="button"
+              className="msg-action-item"
+              onClick={() => {
+                onClose();
+                onShare(message);
+              }}
+            >
+              Share message
             </button>
           )}
 

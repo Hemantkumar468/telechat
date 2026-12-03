@@ -1,14 +1,16 @@
 import React from 'react';
-import { Navigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import Logo from './Logo';
 
 /**
- * Wraps private pages (/ and /profile).
- * Waits for /api/me check to finish before redirecting unauthenticated visitors to /login.
+ * Wraps private pages (/chat, /profile, /blocked).
+ * Waits for /api/me check to finish before redirecting unauthenticated visitors to /login
+ * while preserving the shared target path in ?next= so login returns them right back.
  */
 const ProtectedRoute = ({ children }) => {
   const { user, loading } = useAuth();
+  const location = useLocation();
 
   if (loading) {
     return (
@@ -21,7 +23,16 @@ const ProtectedRoute = ({ children }) => {
   }
 
   if (!user) {
-    return <Navigate to="/login" replace />;
+    const requestedPath = `${location.pathname || ''}${location.search || ''}`;
+    const hasMeaningfulNext =
+      requestedPath &&
+      requestedPath !== '/' &&
+      requestedPath !== '/chat' &&
+      requestedPath !== '/login';
+    const target = hasMeaningfulNext
+      ? `/login?next=${encodeURIComponent(requestedPath)}`
+      : '/login';
+    return <Navigate to={target} replace />;
   }
 
   return children;

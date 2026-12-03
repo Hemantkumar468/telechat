@@ -55,7 +55,7 @@ const StatusViewerModal = ({
   const gestureRef = useRef(null);
   const holdTimerRef = useRef(null);
   const wasOpenRef = useRef(false);
-  const goNextRef = useRef(() => {});
+  const goNextRef = useRef(() => { });
   const onStatusViewedRef = useRef(onStatusViewed);
   const onToastRef = useRef(onToast);
 
@@ -172,7 +172,7 @@ const StatusViewerModal = ({
     setProgress(0);
     if (videoRef.current) {
       videoRef.current.currentTime = 0;
-      videoRef.current.play().catch(() => {});
+      videoRef.current.play().catch(() => { });
     }
   }, [statusIdx, groupIdx, groups]);
 
@@ -234,7 +234,7 @@ const StatusViewerModal = ({
             // Fallback for browsers blocking initial unmuted autoplay
             videoEl.muted = true;
             setIsVideoMuted(true);
-            videoEl.play().catch(() => {});
+            videoEl.play().catch(() => { });
           });
         }
       }
@@ -418,12 +418,12 @@ const StatusViewerModal = ({
         type: 'success',
         action: ownerUser?._id
           ? {
-              label: 'Open chat',
-              onClick: () => {
-                onClose();
-                onOpenReplyChat?.(ownerUser);
-              },
-            }
+            label: 'Open chat',
+            onClick: () => {
+              onClose();
+              onOpenReplyChat?.(ownerUser);
+            },
+          }
           : null,
       });
     } catch (error) {
@@ -573,9 +573,8 @@ const StatusViewerModal = ({
       >
         {/* Top Progress Bars + Author Header */}
         <div
-          className={`status-viewer-top-chrome ${
-            isHolding && dragY === 0 ? 'dimmed' : ''
-          }`}
+          className={`status-viewer-top-chrome ${isHolding && dragY === 0 ? 'dimmed' : ''
+            }`}
         >
           <div className="status-progress-bars" role="presentation">
             {currentStatuses.map((st, idx) => {
@@ -583,8 +582,8 @@ const StatusViewerModal = ({
                 idx < statusIdx
                   ? 100
                   : idx === statusIdx
-                  ? Math.round(progress * 100)
-                  : 0;
+                    ? Math.round(progress * 100)
+                    : 0;
               return (
                 <div key={st._id || idx} className="status-progress-track">
                   <div
@@ -728,6 +727,7 @@ const StatusViewerModal = ({
                 src={currentStatus.mediaUrl}
                 alt={currentStatus.caption || 'Status photo'}
                 className={`status-viewer-media ${mediaReady ? 'ready' : ''}`}
+                decoding="async"
                 onLoad={() => setMediaReady(true)}
                 onError={() => setMediaReady(true)}
                 draggable={false}
@@ -782,9 +782,8 @@ const StatusViewerModal = ({
               type="button"
               className="status-viewed-by-btn"
               onClick={handleOpenViewers}
-              aria-label={`Viewed by ${ownerViewsCount} ${
-                ownerViewsCount === 1 ? 'person' : 'people'
-              }${ownerLikesCount > 0 ? `, liked by ${ownerLikesCount}` : ''}`}
+              aria-label={`Viewed by ${ownerViewsCount} ${ownerViewsCount === 1 ? 'person' : 'people'
+                }${ownerLikesCount > 0 ? `, liked by ${ownerLikesCount}` : ''}`}
             >
               <svg
                 width="18"

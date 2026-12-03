@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
@@ -16,14 +16,16 @@ import { sortChannelsByActivity } from '../utils/channelUtils';
 import { getUserDisplayName } from '../utils/userDisplay';
 import Sidebar from '../components/Sidebar';
 import ChatWindow from '../components/ChatWindow';
-import ChannelWindow from '../components/ChannelWindow';
 import FullPageError from '../components/FullPageError';
-import SettingsPanel from '../components/SettingsPanel';
-import NewGroupModal from '../components/NewGroupModal';
-import StatusCreateModal from '../components/StatusCreateModal';
-import StatusViewerModal from '../components/StatusViewerModal';
-import ChannelCreateModal from '../components/ChannelCreateModal';
-import NotificationBellPanel from '../components/NotificationBellPanel';
+
+const ChannelWindow = lazy(() => import('../components/ChannelWindow'));
+const SettingsPanel = lazy(() => import('../components/SettingsPanel'));
+const NewGroupModal = lazy(() => import('../components/NewGroupModal'));
+const StatusCreateModal = lazy(() => import('../components/StatusCreateModal'));
+const StatusViewerModal = lazy(() => import('../components/StatusViewerModal'));
+const ChannelCreateModal = lazy(() => import('../components/ChannelCreateModal'));
+const NotificationBellPanel = lazy(() => import('../components/NotificationBellPanel'));
+const UserProfileSheet = lazy(() => import('../components/UserProfileSheet'));
 
 const sortContactsByName = (list) =>
   [...list].sort((a, b) =>
@@ -110,6 +112,10 @@ const ChatPage = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
   const [loadingSearch, setLoadingSearch] = useState(false);
+  const [searchPage, setSearchPage] = useState(1);
+  const [hasMoreSearch, setHasMoreSearch] = useState(false);
+  const [loadingMoreSearch, setLoadingMoreSearch] = useState(false);
+  const [deepLinkProfileUserId, setDeepLinkProfileUserId] = useState(null);
 
   // Connection requests state in the "Requests" tab
   const [incomingRequests, setIncomingRequests] = useState([]);
@@ -296,21 +302,43 @@ const ChatPage = () => {
     }
   }, [showToast]);
 
-  // 3. Search registered non-blocked users with connection state
-  const fetchSearchUsers = useCallback(async (query = '') => {
-    setLoadingSearch(true);
-    try {
-      const encoded = encodeURIComponent(query.trim());
-      const path = encoded ? `/api/users?search=${encoded}` : '/api/users';
-      const data = await apiFetch(path);
-      setSearchResults(data.users || []);
-    } catch (error) {
-      showToast(error, { type: 'error', fallback: 'Search did not work. Please try again.' });
-      console.error('Failed to search users:', error.message);
-    } finally {
-      setLoadingSearch(false);
-    }
-  }, [showToast]);
+  // 3. Search registered non-blocked users with connection state (paginated)
+  const fetchSearchUsers = useCallback(
+    async (query = '', pageNum = 1, append = false) => {
+      if (append) {
+        setLoadingMoreSearch(true);
+      } else {
+        setLoadingSearch(true);
+      }
+      try {
+        const encoded = encodeURIComponent(query.trim());
+        const path = `/api/users?page=${pageNum}&limit=25${
+          encoded ? `&search=${encoded}` : ''
+        }`;
+        const data = await apiFetch(path);
+        const list = data.users || [];
+        setSearchResults((prev) => {
+          if (!append) return list;
+          const seen = new Set(prev.map((u) => u._id));
+          return [...prev, ...list.filter((u) => !seen.has(u._id))];
+        });
+        setSearchPage(pageNum);
+        setHasMoreSearch(Boolean(data.pagination?.hasMore));
+      } catch (error) {
+        showToast(error, { type: 'error', fallback: 'Search did not work. Please try again.' });
+        console.error('Failed to search users:', error.message);
+      } finally {
+        setLoadingSearch(false);
+        setLoadingMoreSearch(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleLoadMoreSearch = useCallback(() => {
+    if (loadingMoreSearch || !hasMoreSearch) return;
+    fetchSearchUsers(searchQuery, searchPage + 1, true);
+  }, [fetchSearchUsers, hasMoreSearch, loadingMoreSearch, searchPage, searchQuery]);
 
   // 3b. Load active statuses ("My status" + contacts' feed)
   const fetchStatuses = useCallback(async ({ silent = false } = {}) => {
@@ -492,13 +520,23 @@ const ChatPage = () => {
     fetchNotificationUnreadCount,
   ]);
 
-  // Handle deep links from Web Push (?tab=calls&callFrom=<id>), group invite (?group=<id>), or channel (?channel=<slugOrId>)
+  // Handle deep links from Web Push (?tab=calls&callFrom=<id>), group invite (?group=<id>),
+  // channel link (?channel=<slugOrId>), or profile link (?user=<id>)
   useEffect(() => {
     const requestedTab = searchParams.get('tab');
     const callFromId = searchParams.get('callFrom');
     const requestedGroupId = searchParams.get('group');
     const requestedChannel = searchParams.get('channel');
-    if (!requestedTab && !callFromId && !requestedGroupId && !requestedChannel) return;
+    const requestedUserId = searchParams.get('user');
+    if (
+      !requestedTab &&
+      !callFromId &&
+      !requestedGroupId &&
+      !requestedChannel &&
+      !requestedUserId
+    ) {
+      return;
+    }
 
     if (requestedTab === 'calls') {
       setActiveTab('calls');
@@ -530,15 +568,49 @@ const ChatPage = () => {
       return;
     }
 
+    if (requestedUserId) {
+      if (user?._id && requestedUserId === user._id) {
+        setSettingsInitialSubView('view');
+        setSettingsOpen(true);
+      } else {
+        setDeepLinkProfileUserId(requestedUserId);
+      }
+      setSearchParams({}, { replace: true });
+      return;
+    }
+
     if (requestedGroupId) {
-      if (loadingGroups) return;
       const targetGroup = groups.find((g) => g._id === requestedGroupId);
       if (targetGroup) {
         setActiveTab('chats');
         setSelectedChannel(null);
         setSelectedUser(null);
         setSelectedGroup(targetGroup);
+        setSearchParams({}, { replace: true });
+        return;
       }
+      if (loadingGroups) return;
+
+      apiFetch(`/api/groups/${encodeURIComponent(requestedGroupId)}`)
+        .then((res) => {
+          if (res?.group) {
+            setGroups((prev) =>
+              prev.some((g) => g._id === res.group._id)
+                ? prev
+                : sortGroupsByActivity([res.group, ...prev])
+            );
+            setActiveTab('chats');
+            setSelectedChannel(null);
+            setSelectedUser(null);
+            setSelectedGroup(res.group);
+          }
+        })
+        .catch((err) => {
+          showToast(
+            getFriendlyErrorMessage(err, 'Could not open this group.'),
+            { type: 'error' }
+          );
+        });
       setSearchParams({}, { replace: true });
       return;
     }
@@ -553,7 +625,7 @@ const ChatPage = () => {
     } else if (requestedTab && !callFromId) {
       setSearchParams({}, { replace: true });
     }
-  }, [searchParams, contacts, groups, loadingGroups, setSearchParams, showToast]);
+  }, [searchParams, contacts, groups, loadingGroups, setSearchParams, showToast, user?._id]);
 
   // Debounced search fetch whenever on the Search tab
   useEffect(() => {
@@ -2049,6 +2121,9 @@ const ChatPage = () => {
         onSearchChange={setSearchQuery}
         searchResults={searchResults}
         loadingSearch={loadingSearch}
+        hasMoreSearch={hasMoreSearch}
+        loadingMoreSearch={loadingMoreSearch}
+        onLoadMoreSearch={handleLoadMoreSearch}
         incomingRequests={incomingRequests}
         outgoingRequests={outgoingRequests}
         loadingRequests={loadingRequests}
@@ -2102,102 +2177,150 @@ const ChatPage = () => {
         bellButtonRef={bellButtonRef}
       />
 
-      <NotificationBellPanel
-        isOpen={notificationsOpen}
-        onClose={() => setNotificationsOpen(false)}
-        returnFocusRef={bellButtonRef}
-        notifications={notifications}
-        unreadCount={notificationUnreadCount}
-        loading={loadingNotifications}
-        error={notificationsError}
-        hasMore={hasMoreNotifications}
-        loadingMore={loadingMoreNotifications}
-        busyId={notificationBusyId || busyActionId}
-        onRetry={() => fetchNotifications(1, false)}
-        onLoadMore={handleLoadMoreNotifications}
-        onMarkAllRead={handleMarkAllNotificationsRead}
-        onMarkOneRead={handleMarkNotificationRead}
-        onDeleteNotification={handleDeleteNotification}
-        onAcceptRequestNotification={handleAcceptFromBell}
-        onRejectRequestNotification={handleRejectFromBell}
-        onCallBackNotification={handleCallBackFromBell}
-        onOpenNotification={handleOpenNotificationTarget}
-      />
+      {notificationsOpen && (
+        <Suspense fallback={null}>
+          <NotificationBellPanel
+            isOpen={notificationsOpen}
+            onClose={() => {
+              setNotificationsOpen(false);
+              requestAnimationFrame(() => bellButtonRef.current?.focus?.());
+            }}
+            returnFocusRef={bellButtonRef}
+            notifications={notifications}
+            unreadCount={notificationUnreadCount}
+            loading={loadingNotifications}
+            error={notificationsError}
+            hasMore={hasMoreNotifications}
+            loadingMore={loadingMoreNotifications}
+            busyId={notificationBusyId || busyActionId}
+            onRetry={() => fetchNotifications(1, false)}
+            onLoadMore={handleLoadMoreNotifications}
+            onMarkAllRead={handleMarkAllNotificationsRead}
+            onMarkOneRead={handleMarkNotificationRead}
+            onDeleteNotification={handleDeleteNotification}
+            onAcceptRequestNotification={handleAcceptFromBell}
+            onRejectRequestNotification={handleRejectFromBell}
+            onCallBackNotification={handleCallBackFromBell}
+            onOpenNotification={handleOpenNotificationTarget}
+          />
+        </Suspense>
+      )}
 
-      <SettingsPanel
-        isOpen={settingsOpen}
-        contacts={contacts}
-        initialSubView={settingsInitialSubView}
-        onClose={() => setSettingsOpen(false)}
-        returnFocusRef={settingsButtonRef}
-      />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsPanel
+            isOpen={settingsOpen}
+            contacts={contacts}
+            initialSubView={settingsInitialSubView}
+            onClose={() => {
+              setSettingsOpen(false);
+              requestAnimationFrame(() => settingsButtonRef.current?.focus?.());
+            }}
+            returnFocusRef={settingsButtonRef}
+          />
+        </Suspense>
+      )}
 
-      <NewGroupModal
-        isOpen={newGroupOpen}
-        contacts={contacts}
-        onClose={() => setNewGroupOpen(false)}
-        onToast={showToast}
-        returnFocusRef={newGroupButtonRef}
-        onGroupCreated={(createdGroup) => {
-          upsertGroupInList(createdGroup);
-          handleSelectGroup(createdGroup);
-          setActiveTab('chats');
-        }}
-      />
+      {newGroupOpen && (
+        <Suspense fallback={null}>
+          <NewGroupModal
+            isOpen={newGroupOpen}
+            contacts={contacts}
+            onClose={() => setNewGroupOpen(false)}
+            onToast={showToast}
+            returnFocusRef={newGroupButtonRef}
+            onGroupCreated={(createdGroup) => {
+              upsertGroupInList(createdGroup);
+              handleSelectGroup(createdGroup);
+              setActiveTab('chats');
+            }}
+          />
+        </Suspense>
+      )}
 
-      <StatusCreateModal
-        isOpen={statusCreateOpen}
-        user={user}
-        contacts={contacts}
-        onClose={() => setStatusCreateOpen(false)}
-        onStatusCreated={handleStatusCreated}
-        onUserUpdated={updateUser}
-        onToast={showToast}
-      />
+      {statusCreateOpen && (
+        <Suspense fallback={null}>
+          <StatusCreateModal
+            isOpen={statusCreateOpen}
+            user={user}
+            contacts={contacts}
+            onClose={() => setStatusCreateOpen(false)}
+            onStatusCreated={handleStatusCreated}
+            onUserUpdated={updateUser}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
 
-      <StatusViewerModal
-        isOpen={statusViewerState.open}
-        groups={statusViewerGroups}
-        initialGroupIndex={statusViewerState.groupIndex}
-        initialStatusIndex={statusViewerState.statusIndex}
-        onClose={() => setStatusViewerState((prev) => ({ ...prev, open: false }))}
-        onStatusViewed={handleStatusViewedLocal}
-        onStatusLiked={handleStatusLikedLocal}
-        onStatusDeleted={handleStatusDeletedLocal}
-        onOpenReplyChat={handleOpenReplyChat}
-        onAddMoreStatus={() => setStatusCreateOpen(true)}
-        onToast={showToast}
-      />
+      {statusViewerState.open && (
+        <Suspense fallback={null}>
+          <StatusViewerModal
+            isOpen={statusViewerState.open}
+            groups={statusViewerGroups}
+            initialGroupIndex={statusViewerState.groupIndex}
+            initialStatusIndex={statusViewerState.statusIndex}
+            onClose={() => setStatusViewerState((prev) => ({ ...prev, open: false }))}
+            onStatusViewed={handleStatusViewedLocal}
+            onStatusLiked={handleStatusLikedLocal}
+            onStatusDeleted={handleStatusDeletedLocal}
+            onOpenReplyChat={handleOpenReplyChat}
+            onAddMoreStatus={() => setStatusCreateOpen(true)}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
 
-      <ChannelCreateModal
-        isOpen={channelCreateOpen}
-        onClose={() => setChannelCreateOpen(false)}
-        onToast={showToast}
-        returnFocusRef={createChannelBtnRef}
-        onChannelCreated={(createdChannel) => {
-          setMyChannels((prev) =>
-            sortChannelsByActivity([
-              createdChannel,
-              ...prev.filter((c) => c._id !== createdChannel._id),
-            ])
-          );
-          handleSelectChannel(createdChannel);
-          setActiveTab('channels');
-        }}
-      />
+      {channelCreateOpen && (
+        <Suspense fallback={null}>
+          <ChannelCreateModal
+            isOpen={channelCreateOpen}
+            onClose={() => setChannelCreateOpen(false)}
+            onToast={showToast}
+            returnFocusRef={createChannelBtnRef}
+            onChannelCreated={(createdChannel) => {
+              setMyChannels((prev) =>
+                sortChannelsByActivity([
+                  createdChannel,
+                  ...prev.filter((c) => c._id !== createdChannel._id),
+                ])
+              );
+              handleSelectChannel(createdChannel);
+              setActiveTab('channels');
+            }}
+          />
+        </Suspense>
+      )}
+
+      {deepLinkProfileUserId && (
+        <Suspense fallback={null}>
+          <UserProfileSheet
+            userId={deepLinkProfileUserId}
+            isOpen={Boolean(deepLinkProfileUserId)}
+            onClose={() => setDeepLinkProfileUserId(null)}
+            onMessageUser={(target) => {
+              setDeepLinkProfileUserId(null);
+              handleMessageFromSearch(target);
+            }}
+            onBlockUser={handleBlockUser}
+            onUnblockUser={handleUnblockUser}
+          />
+        </Suspense>
+      )}
 
       {selectedChannel ? (
-        <ChannelWindow
-          channel={selectedChannel}
-          onBack={() => setSelectedChannel(null)}
-          otherUnreadCount={otherUnreadCount}
-          onChannelUpdated={handleChannelUpdated}
-          onChannelFollowed={handleChannelFollowed}
-          onChannelUnfollowed={handleChannelUnfollowed}
-          onChannelDeleted={handleChannelDeleted}
-          onPostsRead={handlePostsRead}
-          registerChannelLiveHandler={registerChannelLiveHandler}
-        />
+        <Suspense fallback={<main className="chat-window"><div className="chat-empty"><div className="spinner" /></div></main>}>
+          <ChannelWindow
+            channel={selectedChannel}
+            onBack={() => setSelectedChannel(null)}
+            otherUnreadCount={otherUnreadCount}
+            onChannelUpdated={handleChannelUpdated}
+            onChannelFollowed={handleChannelFollowed}
+            onChannelUnfollowed={handleChannelUnfollowed}
+            onChannelDeleted={handleChannelDeleted}
+            onPostsRead={handlePostsRead}
+            registerChannelLiveHandler={registerChannelLiveHandler}
+          />
+        </Suspense>
       ) : (
         <ChatWindow
           selectedUser={selectedUser}

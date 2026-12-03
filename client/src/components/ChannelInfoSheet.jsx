@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../utils/api';
 import { getFriendlyErrorMessage } from '../utils/errorMessages';
-import { validateClientMediaSelection } from '../utils/media';
+import { compressImageFile, validateClientMediaSelection } from '../utils/media';
+import { copyTextWithFallback, shareOrCopyLink } from '../utils/shareLink';
 import {
   channelAsAvatarUser,
   getChannelShareUrl,
@@ -204,22 +205,23 @@ const ChannelInfoSheet = ({
   };
 
   const handlePhotoUpload = async (e) => {
-    const file = e.target.files?.[0];
+    const rawFile = e.target.files?.[0];
     e.target.value = '';
-    if (!file || uploadingPhoto) return;
+    if (!rawFile || uploadingPhoto) return;
 
-    const err = validateClientMediaSelection(file, 'image');
+    const err = validateClientMediaSelection(rawFile, 'image');
     if (err) {
       onToast(err, { type: 'error' });
-      return;
-    }
-    if (file.size > MAX_PHOTO_BYTES) {
-      onToast('Channel photo must be 5 MB or less.', { type: 'error' });
       return;
     }
 
     setUploadingPhoto(true);
     try {
+      const { file } = await compressImageFile(rawFile, 960, 0.84);
+      if (file.size > MAX_PHOTO_BYTES) {
+        onToast('Channel photo must be 5 MB or less.', { type: 'error' });
+        return;
+      }
       const formData = new FormData();
       formData.append('photo', file);
       const data = await apiFetch(`/api/channels/${channel._id}`, {
@@ -283,17 +285,30 @@ const ChannelInfoSheet = ({
 
   const handleCopyShareLink = async () => {
     if (!shareUrl) return;
-    try {
-      await navigator.clipboard.writeText(shareUrl);
+    const res = await copyTextWithFallback(shareUrl);
+    if (res.ok) {
       setCopiedLink(true);
-      onToast('Channel link copied!', { type: 'success' });
+      onToast('Link copied.', { type: 'success' });
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = setTimeout(() => setCopiedLink(false), 2000);
-    } catch {
+    } else {
       onToast('Could not copy automatically. Long-press the link instead.', {
         type: 'error',
       });
     }
+  };
+
+  const handleShareChannelLink = async () => {
+    if (!shareUrl) return;
+    await shareOrCopyLink({
+      url: shareUrl,
+      title: channel?.name ? `${channel.name} on TeleChat` : 'TeleChat Channel',
+      text: channel?.name
+        ? `Follow "${channel.name}" on TeleChat:`
+        : 'Follow this channel on TeleChat:',
+      onToast: (msg, opts) => onToast(msg, opts),
+      copiedMessage: 'Link copied.',
+    });
   };
 
   const handleResetInvite = async () => {
@@ -622,6 +637,13 @@ const ChannelInfoSheet = ({
                   {shareUrl}
                 </div>
                 <div className="channel-share-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={handleShareChannelLink}
+                  >
+                    Share link
+                  </button>
                   <button
                     type="button"
                     className="btn-secondary"

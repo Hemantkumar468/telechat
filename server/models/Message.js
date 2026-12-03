@@ -189,9 +189,12 @@ messageSchema.pre('validate', function validateMessageContent(next) {
   return next();
 });
 
-// Indexes for 1-to-1 chats and group chats
-messageSchema.index({ sender: 1, receiver: 1, createdAt: 1 });
+// Indexes for 1-to-1 chats, shared media, and group chats
+messageSchema.index({ sender: 1, receiver: 1, createdAt: -1, _id: -1 });
+messageSchema.index({ receiver: 1, sender: 1, createdAt: -1, _id: -1 });
 messageSchema.index({ receiver: 1, sender: 1, seen: 1 });
+messageSchema.index({ sender: 1, receiver: 1, type: 1, createdAt: -1 });
 messageSchema.index({ group: 1, createdAt: -1, _id: -1 });
+messageSchema.index({ group: 1, type: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Message', messageSchema);

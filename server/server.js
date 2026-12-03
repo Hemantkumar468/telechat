@@ -19,6 +19,7 @@ if (missingEnvVars.length > 0) {
 
 const http = require('http');
 const express = require('express');
+const compression = require('compression');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
 const session = require('express-session');
@@ -33,6 +34,7 @@ const passport = require('./config/passport');
 const authRoutes = require('./routes/auth');
 const apiRoutes = require('./routes/api');
 const { notFound, errorHandler } = require('./middleware/errorHandler');
+const { requestTiming } = require('./middleware/requestTiming');
 const initializeSocket = require('./socket/socketHandler');
 const { startStatusCleanupJob } = require('./jobs/statusCleanupJob');
 
@@ -65,9 +67,11 @@ app.use(
   })
 );
 
-// 2. Body & Cookie Parsers
+// 2. Response Compression, Body/Cookie Parsers & Timing Instrumentation
+app.use(compression({ threshold: 1024 }));
 app.use(express.json({ limit: '16kb' }));
 app.use(cookieParser());
+app.use(requestTiming());
 
 // 3. Temporary session middleware used ONLY by Passport to store & verify
 //    the OAuth 2.0 CSRF "state" parameter between /auth/google and /auth/google/callback.

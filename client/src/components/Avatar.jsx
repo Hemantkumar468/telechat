@@ -36,6 +36,8 @@ const Avatar = ({ user, size = 44, isOnline = false }) => {
           className="avatar-img"
           style={{ width: size, height: size }}
           referrerPolicy="no-referrer"
+          loading="lazy"
+          decoding="async"
           onError={() => setImgFailed(true)}
         />
       ) : (

@@ -5,11 +5,13 @@ import { apiFetch } from '../utils/api';
 import { trapTabKey } from '../utils/focusTrap';
 import { getFriendlyErrorMessage } from '../utils/errorMessages';
 import {
+  compressImageFile,
   downloadMediaFile,
   formatFileSize,
   getDocExtensionBadge,
   refreshMessageFileUrl,
 } from '../utils/media';
+import { copyTextWithFallback, shareOrCopyLink } from '../utils/shareLink';
 import {
   ALLOWED_AVATAR_EXTENSIONS,
   ALLOWED_AVATAR_TYPES,
@@ -261,21 +263,26 @@ const GroupInfoSheet = ({
   };
 
   const handlePhotoPick = async (event) => {
-    const file = event.target.files?.[0];
+    const rawFile = event.target.files?.[0];
     event.target.value = '';
-    if (!file) return;
+    if (!rawFile) return;
 
-    if (!isValidGroupPhoto(file)) {
+    if (!isValidGroupPhoto(rawFile)) {
       showToast('Please pick a JPG, PNG, or WEBP photo.', { type: 'error' });
       return;
     }
-    if (file.size > MAX_AVATAR_BYTES) {
+    if (rawFile.size > 25 * 1024 * 1024) {
       showToast('Group photo must be 5 MB or less.', { type: 'error' });
       return;
     }
 
     setUploadingPhoto(true);
     try {
+      const { file } = await compressImageFile(rawFile, 960, 0.84);
+      if (file.size > MAX_AVATAR_BYTES) {
+        showToast('Group photo must be 5 MB or less.', { type: 'error' });
+        return;
+      }
       const formData = new FormData();
       formData.append('photo', file);
       const data = await apiFetch(`/api/groups/${group._id}/photo`, {
@@ -348,17 +355,28 @@ const GroupInfoSheet = ({
 
   const handleCopyInvite = async () => {
     if (!inviteUrl) return;
-    try {
-      await navigator.clipboard.writeText(inviteUrl);
+    const res = await copyTextWithFallback(inviteUrl);
+    if (res.ok) {
       setCopiedInvite(true);
-      showToast('Invite link copied.', { type: 'success' });
+      showToast('Link copied.', { type: 'success' });
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = setTimeout(() => setCopiedInvite(false), 2000);
-    } catch {
+    } else {
       showToast('Could not copy automatically. Select and copy the link manually.', {
         type: 'error',
       });
     }
+  };
+
+  const handleShareInvite = async () => {
+    if (!inviteUrl) return;
+    await shareOrCopyLink({
+      url: inviteUrl,
+      title: group?.name ? `Join ${group.name} on TeleChat` : 'Join group on TeleChat',
+      text: group?.name ? `Join "${group.name}" on TeleChat:` : 'Join our group on TeleChat:',
+      onToast: (msg, opts) => showToast(msg, opts),
+      copiedMessage: 'Link copied.',
+    });
   };
 
   const handleResetInvite = async () => {
@@ -1100,6 +1118,15 @@ const GroupInfoSheet = ({
                     <button
                       type="button"
                       className="action-btn action-primary"
+                      disabled={Boolean(inviteBusyAction)}
+                      onClick={handleShareInvite}
+                    >
+                      Share link
+                    </button>
+
+                    <button
+                      type="button"
+                      className="action-btn action-secondary"
                       disabled={Boolean(inviteBusyAction)}
                       onClick={handleCopyInvite}
                     >

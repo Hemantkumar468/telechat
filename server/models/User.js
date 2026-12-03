@@ -156,4 +156,6 @@ const userSchema = new mongoose.Schema({
   },
 });
 
+userSchema.index({ name: 1 });
+
 module.exports = mongoose.model('User', userSchema);

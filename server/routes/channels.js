@@ -196,6 +196,7 @@ router.get(
     );
     await hydrateChannelMedia(channels);
 
+    res.set('Cache-Control', 'private, max-age=15');
     res.status(200).json({
       success: true,
       channels,
@@ -248,43 +249,58 @@ const handleGetMyChannels = asyncHandler(async (req, res) => {
 
   const allChannelIds = channelDocs.map((c) => c._id);
 
-  // Batch fetch latest post per channel + unread counts
-  const latestPostsAgg = await ChannelPost.aggregate([
-    { $match: { channel: { $in: allChannelIds } } },
-    { $sort: { createdAt: -1, _id: -1 } },
-    {
-      $group: {
-        _id: '$channel',
-        post: { $first: '$$ROOT' },
+  // Batch fetch latest post per channel + unread counts in parallel (avoids N+1 queries)
+  const unreadOrPredicates = channelDocs.map((ch) => {
+    const follow = followMap.get(ch._id.toString());
+    const lastReadAt = follow?.lastReadAt || follow?.createdAt || ch.createdAt;
+    return { channel: ch._id, createdAt: { $gt: lastReadAt } };
+  });
+
+  const [latestPostsAgg, unreadAgg] = await Promise.all([
+    ChannelPost.aggregate([
+      { $match: { channel: { $in: allChannelIds } } },
+      { $sort: { createdAt: -1, _id: -1 } },
+      {
+        $group: {
+          _id: '$channel',
+          post: { $first: '$$ROOT' },
+        },
       },
-    },
+    ]),
+    ChannelPost.aggregate([
+      {
+        $match: {
+          channel: { $in: allChannelIds },
+          createdBy: { $ne: req.user._id },
+          $or: unreadOrPredicates,
+        },
+      },
+      {
+        $group: {
+          _id: '$channel',
+          unreadCount: { $sum: 1 },
+        },
+      },
+    ]),
   ]);
 
   const latestPostByChannel = new Map();
   const rawLatestPosts = [];
-  latestPostsAgg.forEach((entry) => {
+  (latestPostsAgg || []).forEach((entry) => {
     if (entry?._id && entry.post) {
       latestPostByChannel.set(entry._id.toString(), entry.post);
       rawLatestPosts.push(entry.post);
     }
   });
 
-  const mediaUrlMap = await presignChannelPostKeys(rawLatestPosts);
+  const unreadMap = new Map();
+  (unreadAgg || []).forEach((entry) => {
+    if (entry?._id) {
+      unreadMap.set(entry._id.toString(), entry.unreadCount || 0);
+    }
+  });
 
-  const unreadCounts = await Promise.all(
-    channelDocs.map(async (ch) => {
-      const cidStr = ch._id.toString();
-      const follow = followMap.get(cidStr);
-      const lastReadAt = follow?.lastReadAt || follow?.createdAt || ch.createdAt;
-      const count = await ChannelPost.countDocuments({
-        channel: ch._id,
-        createdAt: { $gt: lastReadAt },
-        createdBy: { $ne: myId },
-      });
-      return [cidStr, count];
-    })
-  );
-  const unreadMap = new Map(unreadCounts);
+  const mediaUrlMap = await presignChannelPostKeys(rawLatestPosts);
 
   const enriched = channelDocs.map((ch) => {
     const cidStr = ch._id.toString();

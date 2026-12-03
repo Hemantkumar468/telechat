@@ -480,10 +480,9 @@ const initializeSocket = (io) => {
         await populateMessageRelations(savedMessage);
         const rawSaved = savedMessage.toObject();
 
-        const [senderContactSet, senderBlockedIds, senderDoc, recipientDocs] = await Promise.all([
+        const [senderContactSet, senderBlockedIds, recipientDocs] = await Promise.all([
           getAcceptedContactIdSet(senderId),
           getBlockedUserIdsFor(senderId),
-          User.findById(senderId).select('settings').lean(),
           onlineMemberIds.length > 0
             ? User.find({ _id: { $in: onlineMemberIds } }).select('settings mutedGroups').lean()
             : Promise.resolve([]),
@@ -502,7 +501,7 @@ const initializeSocket = (io) => {
         const senderMessageData = await formatMessageForViewer(rawSaved, senderId, {
           contactSet: senderContactSet,
           blockedSet,
-          viewerPrivacy: normalizeSettings(senderDoc?.settings).privacy,
+          viewerPrivacy: normalizeSettings(socket.user?.settings).privacy,
         });
         io.to(senderId).emit('group:message:receive', senderMessageData);
 

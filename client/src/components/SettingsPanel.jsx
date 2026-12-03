@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { apiFetch } from '../utils/api';
 import { getFriendlyErrorMessage } from '../utils/errorMessages';
+import { compressImageFile } from '../utils/media';
 import {
   ALLOWED_AVATAR_EXTENSIONS,
   ALLOWED_AVATAR_TYPES,
@@ -128,14 +129,14 @@ const SettingsPanel = ({
     onClose();
   };
 
-  const handleAvatarFilePicked = (event) => {
-    const file = event.target.files?.[0];
+  const handleAvatarFilePicked = async (event) => {
+    const rawFile = event.target.files?.[0];
     event.target.value = '';
-    if (!file) return;
+    if (!rawFile) return;
 
-    const lowerName = (file.name || '').toLowerCase();
+    const lowerName = (rawFile.name || '').toLowerCase();
     const validExt = ALLOWED_AVATAR_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
-    const mime = (file.type || '').toLowerCase();
+    const mime = (rawFile.type || '').toLowerCase();
     const validMime = mime ? ALLOWED_AVATAR_TYPES.includes(mime) : validExt;
 
     if (!validExt || !validMime) {
@@ -143,6 +144,12 @@ const SettingsPanel = ({
       return;
     }
 
+    if (rawFile.size > 25 * 1024 * 1024) {
+      showToast(SETTINGS_COPY.avatar.tooLarge, { type: 'error' });
+      return;
+    }
+
+    const { file } = await compressImageFile(rawFile, 800, 0.84);
     if (file.size > MAX_AVATAR_BYTES) {
       showToast(SETTINGS_COPY.avatar.tooLarge, { type: 'error' });
       return;
